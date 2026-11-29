@@ -1,6 +1,6 @@
 from base64 import b64decode, b64encode
 from binascii import Error as Base64Error
-from collections import defaultdict
+from collections import Counter, defaultdict
 from contextlib import closing, contextmanager
 from datetime import date, datetime, timedelta, timezone
 import gzip
@@ -28,9 +28,16 @@ from workspace import (MAX_REVISION, MAX_WORKSPACE_BYTES, PART_LABEL_FIELDS, WOR
 
 SCHEMA_VERSION = 1
 MAX_QUANTITY = 50_000
-REGISTRY_BACKUP_VERSION = 1
+REGISTRY_BACKUP_VERSION = 2
 REGISTRY_TIMESTAMP_FIELDS = ("createdAt", "updatedAt")
 REGISTRY_FOLDER_COLORS = {"yellow", "blue", "green", "pink", "violet", "gray"}
+MAX_CAD_ANNOTATIONS = 2000
+MAX_ORDER_PRODUCT_DRAWING_BYTES = 8 * 1024 * 1024
+MAX_ORDER_PRODUCT_DRAWING_SIDE = 8192
+MAX_ORDER_PRODUCT_DRAWING_PIXELS = 4096 ** 2
+ORDER_PRODUCT_DRAWING_FORMATS = {"image/png": ("PNG", b"\x89PNG\r\n\x1a\n"), "image/jpeg": ("JPEG", b"\xff\xd8\xff")}
+PART_LEGEND_PRIVATE_FIELDS = ("employeeComments", "designerComments")
+PART_LEGEND_PRINT_FIELDS = ("developer", "date", "comments")
 REGISTRY_SUBTREE = """
     WITH RECURSIVE registry_subtree(id) AS (
         SELECT id FROM registry WHERE id=:root OR (
@@ -46,8 +53,9 @@ REGISTRY_SUMMARY_COLUMNS = """
     json_extract(data, '$.createdAt') AS createdAt, json_extract(data, '$.updatedAt') AS updatedAt,
     CASE WHEN kind = 'folder' THEN data
          WHEN kind = 'part' AND json_type(data, '$.pattern') = 'object' THEN
-              json_object('patternId', json_extract(data, '$.pattern.id'),
-                          'patternQuantity', json_extract(data, '$.pattern.quantity'))
+              json_patch(json_object('patternId', json_extract(data, '$.pattern.id'),
+                                     'patternQuantity', json_extract(data, '$.pattern.quantity')),
+                         json_object('sourceDrawingKey', json_extract(data, '$.sourceDrawingKey')))
          ELSE '{}' END AS data
 """
 MOSCOW_TIME = timezone(timedelta(hours=3))
@@ -64,6 +72,22 @@ CUT_STATISTICS_SCHEMA = """
         cut_id TEXT PRIMARY KEY REFERENCES cuts(id) ON DELETE CASCADE,
         workspace_mode TEXT, cut_revision INTEGER, width_mm REAL, prepared INTEGER,
         metrics TEXT, started_at TEXT, finished_at TEXT
+    )
+"""
+REGISTRY_SETTINGS_SCHEMA = """
+    CREATE TABLE IF NOT EXISTS registry_settings (key TEXT PRIMARY KEY, data TEXT NOT NULL)
+"""
+PART_PAIRS_SCHEMA = """
+    CREATE TABLE IF NOT EXISTS part_pairs (
+        first_id TEXT NOT NULL REFERENCES registry(id) ON DELETE CASCADE,
+        second_id TEXT NOT NULL REFERENCES registry(id) ON DELETE CASCADE,
+        PRIMARY KEY(first_id, second_id), CHECK(first_id < second_id)
+    )
+"""
+ORDER_PRODUCT_DRAWINGS_SCHEMA = """
+    CREATE TABLE IF NOT EXISTS order_product_drawings (
+        order_id TEXT PRIMARY KEY REFERENCES orders(id) ON DELETE CASCADE,
+        name TEXT NOT NULL, content_type TEXT NOT NULL, width INTEGER NOT NULL, height INTEGER NOT NULL, data BLOB NOT NULL
     )
 """
 CUTS_WITH_STATISTICS = """
@@ -95,18 +119,84 @@ def name(value, label="название"):
     return value.strip()
 
 
-def part_legend(value):
+def part_comment(value, *, limit=2000):
+    if (not isinstance(value, str) or len(value) > limit
+            or any(ord(ch) < 32 and ch not in "\r\n\t" or 0xD800 <= ord(ch) <= 0xDFFF for ch in value)):
+        raise ValueError(f"Особые отметки должны содержать до {limit} символов.")
+    return value
+
+
+def developer_name(value):
+    if not isinstance(value, str) or len(value) > 255 or any(ord(ch) < 32 for ch in value):
+        raise ValueError("Укажите разработчика длиной до 255 символов.")
+    return value.strip()
+
+
+def part_legend(value, previous=None):
     if value is None:
         return None
-    if not isinstance(value, dict) or set(value) - {"developer", "comments", "date"}:
+    if not isinstance(value, dict) or value.keys() - {*PART_LEGEND_PRINT_FIELDS, *PART_LEGEND_PRIVATE_FIELDS}:
         raise ValueError("Некорректная легенда детали.")
-    developer, comments = value.get("developer", ""), value.get("comments", "")
-    if not isinstance(developer, str) or len(developer) > 255 or any(ord(ch) < 32 for ch in developer):
-        raise ValueError("Укажите разработчика длиной до 255 символов.")
-    if (not isinstance(comments, str) or len(comments) > 2000
-            or any(ord(ch) < 32 and ch not in "\r\n\t" for ch in comments)):
-        raise ValueError("Особые отметки должны содержать до 2000 символов.")
-    return {"developer": developer.strip(), "date": datetime.now(MOSCOW_TIME).strftime("%m.%Y"), "comments": comments}
+    result = {"developer": developer_name(value.get("developer", "")), "date": datetime.now(MOSCOW_TIME).strftime("%m.%Y"),
+              "comments": part_comment(value.get("comments", ""), limit=4002)}
+    private = {**(previous or {}), **value}
+    result.update({field: part_comment(private[field]) for field in PART_LEGEND_PRIVATE_FIELDS if field in private})
+    return result
+
+
+def annotation_id(value):
+    if (not isinstance(value, str) or not 0 < len(value) <= 128 or not value.strip()
+            or any(ord(ch) < 32 or 0xD800 <= ord(ch) <= 0xDFFF for ch in value)):
+        raise ValueError("Некорректный идентификатор пометки чертежа.")
+    return value
+
+
+def annotation_point(point, offset):
+    limit = MAX_ABS_COORDINATE_MM
+    if (not isinstance(point, list) or len(point) != 2
+            or any(type(value) not in (int, float) or not -limit <= value <= limit for value in point)):
+        raise ValueError("Некорректные координаты пометки чертежа.")
+    shifted = [value + shift for value, shift in zip(point, offset, strict=True)]
+    if any(not -limit <= value <= limit for value in shifted):
+        raise ValueError("Пометка чертежа вышла за пределы координат.")
+    return shifted
+
+
+def cad_annotations(values, entities, *, offset=(0, 0)):
+    if not isinstance(values, list) or len(values) > MAX_CAD_ANNOTATIONS:
+        raise ValueError(f"Допускается до {MAX_CAD_ANNOTATIONS} пометок чертежа.")
+    identifiers = set()
+    entity_ids = {entity["id"] for entity in entities}
+    annotations = []
+    for value in values:
+        item = object_value(value)
+        kind = item.get("kind")
+        base = {"id", "kind", "text", "position"}
+        if not (kind == "text" and item.keys() == base
+                or kind == "leader" and base | {"anchor"} <= item.keys() <= base | {"anchor", "attachment"}):
+            raise ValueError("Некорректная структура пометки чертежа.")
+        identifier = annotation_id(item["id"])
+        if identifier in identifiers:
+            raise ValueError("Идентификаторы пометок чертежа должны быть уникальными.")
+        identifiers.add(identifier)
+        text = part_comment(item["text"])
+        if not text.strip():
+            raise ValueError("Введите текст пометки чертежа.")
+        result = {"id": identifier, "kind": kind, "text": text, "position": annotation_point(item["position"], offset)}
+        if kind == "leader":
+            result["anchor"] = annotation_point(item["anchor"], offset)
+            if "attachment" in item:
+                attachment = object_value(item["attachment"])
+                if attachment.keys() != {"entityId", "fraction"}:
+                    raise ValueError("Некорректная привязка выноски.")
+                entity_id = annotation_id(attachment["entityId"])
+                fraction = attachment["fraction"]
+                if type(fraction) not in (int, float) or not 0 <= fraction <= 1:
+                    raise ValueError("Некорректное положение привязки выноски.")
+                if entity_id in entity_ids:
+                    result["attachment"] = {"entityId": entity_id, "fraction": fraction}
+        annotations.append(result)
+    return annotations
 
 
 def quantity(value):
@@ -223,6 +313,15 @@ def registry_folder_color(value):
     return value
 
 
+def registry_source_entity_ids(values):
+    if (not isinstance(values, list) or not 0 < len(values) <= MAX_ENTITIES
+            or any(not isinstance(value, str) or not 0 < len(value) <= 128 or value != value.strip()
+                   or any(ord(char) < 32 or 0xD800 <= ord(char) <= 0xDFFF for char in value) for value in values)
+            or len(set(values)) != len(values)):
+        raise ValueError("Некорректные идентификаторы объектов исходного чертежа.")
+    return values
+
+
 def validate_registry_entry(record):
     kind = record["kind"]
     data = object_value(record["data"]).copy()
@@ -249,13 +348,25 @@ def validate_registry_entry(record):
             backup_object(member, {"id", "quantity"})
             identifiers.add(key(member["id"]))
             quantity(member["quantity"])
-        if not members or len(identifiers) != len(members):
+        if len(identifiers) != len(members):
             raise ValueError("Некорректный состав комплекта в резервной копии реестра.")
     elif kind in ("drawing", "part"):
-        allowed = {"entities", "warnings"} | ({"patterns"} if kind == "drawing" else {"paths", "pattern", "partLegend"})
+        allowed = {"entities", "warnings", "sourceDrawingKey", "cadAnnotations"} | (
+            {"patterns", "developer"} if kind == "drawing" else {"paths", "pattern", "partLegend", "sourceEntityIds"})
         if data.keys() - allowed:
             raise ValueError("Некорректные свойства чертежа или детали в резервной копии реестра.")
+        if "sourceDrawingKey" in data:
+            key(data["sourceDrawingKey"])
+        if kind == "drawing" and "developer" in data:
+            developer_name(data["developer"])
+        if kind == "part":
+            if ("sourceDrawingKey" in data) != ("sourceEntityIds" in data):
+                raise ValueError("В резервной копии отсутствуют данные об исходном чертеже детали.")
+            if "sourceEntityIds" in data:
+                registry_source_entity_ids(data["sourceEntityIds"])
         entities = validate_design(data.get("entities"))
+        if "cadAnnotations" in data and cad_annotations(data["cadAnnotations"], entities) != data["cadAnnotations"]:
+            raise ValueError("Пометка в резервной копии ссылается на отсутствующий объект.")
         warnings = data.get("warnings", [])
         if (not isinstance(warnings, list) or len(warnings) > 32
                 or any(not isinstance(warning, str) or len(warning) > 16_384 for warning in warnings)):
@@ -276,8 +387,9 @@ def validate_registry_entry(record):
                 if not any(entity["layer"] == "Долевая" and entity.get("reference") and entity["type"] == "line" for entity in entities):
                     raise ValueError("Для направленной ткани нужна линия долевой.")
             if "partLegend" in data:
-                legend = backup_object(data["partLegend"], {"developer", "date", "comments"})
-                if not isinstance(legend["date"], str) or not re.fullmatch(r"(?:0[1-9]|1[0-2])\.[0-9]{4}", legend["date"]):
+                legend = object_value(data["partLegend"])
+                if (not set(PART_LEGEND_PRINT_FIELDS) <= legend.keys() or not isinstance(legend["date"], str)
+                        or not re.fullmatch(r"(?:0[1-9]|1[0-2])\.[0-9]{4}", legend["date"])):
                     raise ValueError("Некорректная дата легенды в резервной копии реестра.")
                 part_legend(legend)
     else:
@@ -355,9 +467,15 @@ def order_date(value, label):
 
 
 def order_metadata(payload, previous=None):
+    now = None if previous else datetime.now(MOSCOW_TIME)
+    today = now.date().isoformat() if now is not None else None
     previous = previous or {}
-    placed = (previous.get("placedOn") if previous else datetime.now(MOSCOW_TIME).date().isoformat())
-    placed = order_date(payload.get("placedOn", placed), "дату постановки")
+    placed = order_date(payload.get("placedOn", previous.get("placedOn", today)), "дату постановки")
+    placed_at = None
+    if now is not None and placed == today:
+        placed_at = now.isoformat(timespec="seconds")
+    elif placed is not None and placed == previous.get("placedOn"):
+        placed_at = previous.get("placedAt")
     due = order_date(payload.get("dueOn", previous.get("dueOn")), "срок выполнения")
     if placed and due and due < placed:
         raise ValueError("Срок выполнения не может быть раньше даты постановки.")
@@ -368,7 +486,48 @@ def order_metadata(payload, previous=None):
     if not isinstance(designation, str) or len(designation) > 255 or any(ord(ch) < 32 for ch in designation):
         raise ValueError("Введите обозначение изделия длиной до 255 символов.")
     return {"number": name(payload.get("number", previous.get("number")), "номер заказа"),
-            "placedOn": placed, "dueOn": due, "notes": notes, "designation": designation.strip()}
+            "placedOn": placed, "placedAt": placed_at, "dueOn": due, "notes": notes, "designation": designation.strip()}
+
+
+def validate_order_product_drawing(value):
+    from PIL import Image
+
+    drawing = object_value(value)
+    if drawing.keys() != {"data", "contentType", "name"}:
+        raise ValueError("Передайте данные, тип и имя изображения готового изделия.")
+    content_type = drawing["contentType"]
+    image_format = ORDER_PRODUCT_DRAWING_FORMATS.get(content_type) if isinstance(content_type, str) else None
+    if image_format is None:
+        raise ValueError("Добавьте изображение готового изделия в формате PNG или JPEG.")
+    filename = name(drawing["name"], "имя файла изображения")
+    if "/" in filename or "\\" in filename or filename in (".", ".."):
+        raise ValueError("Укажите имя файла изображения без пути.")
+    encoded = drawing["data"]
+    limit = MAX_ORDER_PRODUCT_DRAWING_BYTES
+    if not isinstance(encoded, str):
+        raise ValueError("Передайте изображение готового изделия в Base64.")
+    if len(encoded) > 4 * ((limit + 2) // 3):
+        raise ValueError("Изображение готового изделия превышает 8 МБ.")
+    try:
+        data = b64decode(encoded, validate=True)
+    except (Base64Error, ValueError) as error:
+        raise ValueError("Повреждённые данные изображения готового изделия.") from error
+    if len(data) > limit:
+        raise ValueError("Изображение готового изделия превышает 8 МБ.")
+    if not data.startswith(image_format[1]):
+        raise ValueError("Содержимое изображения не соответствует выбранному формату.")
+    try:
+        with Image.open(BytesIO(data), formats=(image_format[0],)) as image:
+            width, height = image.size
+            if (max(width, height) > MAX_ORDER_PRODUCT_DRAWING_SIDE
+                    or width * height > MAX_ORDER_PRODUCT_DRAWING_PIXELS or getattr(image, "n_frames", 1) != 1):
+                raise ValueError("Изображение должно содержать один кадр до 8192 пикселей по стороне и до 16,7 Мп.")
+            image.verify()
+        with Image.open(BytesIO(data), formats=(image_format[0],)) as image:
+            image.load()
+    except (Image.DecompressionBombError, OSError, SyntaxError) as error:
+        raise ValueError("Повреждённое или слишком большое изображение готового изделия.") from error
+    return filename, content_type, width, height, data
 
 
 def row_data(row):
@@ -392,7 +551,8 @@ def check_composition(draft, cut):
 
 
 def cut_data(cut, **changes):
-    fields = ("name", "widthMm", "members", "prepared", "partCount", "released", "operatorAssignedWidth")
+    fields = ("name", "widthMm", "members", "prepared", "partCount", "released", "operatorAssignedWidth",
+              "partRegistryIds", "partPairs")
     return {**{field: cut[field] for field in fields if field in cut}, **changes}
 
 
@@ -433,7 +593,203 @@ def same_part_geometry(originals, actual):
     return True
 
 
-def restore_part_labels(workspace, source, *, check_geometry=False):
+def legacy_part_selection_paths(part, entities_by_id):
+    if not all(entity["id"] in entities_by_id for entity in part["entities"]):
+        return []
+    entities = []
+    for saved in part["entities"]:
+        source = entities_by_id[saved["id"]].copy()
+        # The source may be a reference drawing, and a saved notch can lose its parent on selection.
+        for field in ("reference", "parentId"):
+            source.pop(field, None)
+            if field in saved:
+                source[field] = saved[field]
+        entities.append(source)
+    try:
+        return prepare_design(entities)["paths"]
+    except (ValueError, PlotterError):
+        return []
+
+
+def legacy_outline(path):
+    if not path["closed"]:
+        return None
+    points = path["points"]
+    if math.dist(points[0], points[-1]) <= POINT_EPSILON_MM:
+        points = points[:-1]
+    outline = []
+    for index, (x, y) in enumerate(points):
+        a, b = points[index - 1]
+        c, d = points[(index + 1) % len(points)]
+        cross = (x - a) * (d - y) - (y - b) * (c - x)
+        if abs(cross) > POINT_EPSILON_MM * math.hypot(c - a, d - b) or (x - a) * (c - x) + (y - b) * (d - y) <= 0:
+            outline.append((x, y))
+    if len(outline) < 3:
+        return None
+    lengths = [math.dist(outline[index - 1], point) for index, point in enumerate(outline)]
+    signature = tuple(sorted(round(length, 3) for length in lengths))
+    return signature, outline
+
+
+def congruent_legacy_outlines(first, second):
+    tolerance = 0.001
+    count = len(first)
+    edge = max(range(count), key=lambda index: math.dist(first[index - 1], first[index]))
+    x, y = first[edge - 1]
+    relative = [(first[(edge - 1 + index) % count][0] - x, first[(edge - 1 + index) % count][1] - y)
+                for index in range(count)]
+    dx, dy = relative[1]
+    length = math.hypot(dx, dy)
+    if length <= tolerance:
+        return False
+    for step in (1, -1):
+        for start, (a, b) in enumerate(second):
+            c, d = second[(start + step) % count]
+            qx, qy = c - a, d - b
+            other_length = math.hypot(qx, qy)
+            if other_length <= tolerance or abs(length - other_length) > tolerance:
+                continue
+            scale = length * other_length
+            cosine, sine = (dx * qx + dy * qy) / scale, (dx * qy - dy * qx) / scale
+            if all(math.dist((a + u * cosine - v * sine, b + u * sine + v * cosine),
+                             second[(start + index * step) % count]) <= tolerance
+                   for index, (u, v) in enumerate(relative)):
+                return True
+    return False
+
+
+class LegacyDrawingOrigins:
+    def __init__(self, db):
+        self.db = db
+        self.drawings = dict(db.execute(
+            "SELECT id, parent FROM registry WHERE kind='drawing' "
+            "AND json_type(data, '$.sourceDrawingKey') IS NULL"))
+        folders = {row["id"]: (row["parent"], row["model"]) for row in db.execute(
+            "SELECT id, parent, json_extract(data, '$.model') AS model FROM registry WHERE kind='folder'")}
+        self.ancestors, self.models = {None: set()}, {None: None}
+        for identifier in folders:
+            ancestors, model = set(), None
+            parent = identifier
+            while parent in folders and parent not in ancestors:
+                ancestors.add(parent)
+                ancestor, is_model = folders[parent]
+                if model is None and is_model == 1:
+                    model = parent
+                parent = ancestor
+            self.ancestors[identifier] = ancestors
+            self.models[identifier] = model
+        self.entities = {}
+        self.outlines = {}
+        self.claimed_entities = {}
+
+    def scope(self, first, second):
+        if first == second:
+            return 2
+        if (first in self.ancestors.get(second, ()) or second in self.ancestors.get(first, ())
+                or self.models.get(first) is not None and self.models.get(first) == self.models.get(second)):
+            return 1
+        return 0
+
+    def drawing_entities(self, identifier):
+        if identifier not in self.entities:
+            data, = self.db.execute("SELECT data FROM registry WHERE id=?", (identifier,)).fetchone()
+            self.entities[identifier] = {entity["id"]: entity for entity in json.loads(data)["entities"]}
+        return self.entities[identifier]
+
+    def scoped_parts(self, parent, *, active_only=False):
+        parents = [other for other in self.ancestors if other and self.scope(parent, other)]
+        query = REGISTRY_SUBTREE + """
+            SELECT * FROM registry WHERE kind='part'
+            AND (parent IS :parent OR parent IN (SELECT value FROM json_each(:parents)))
+            AND json_type(data, '$.sourceDrawingKey') IS NULL
+            AND (NOT :active_only OR id NOT IN (SELECT id FROM registry_subtree))
+        """
+        return map(row_data, self.db.execute(query, {"root": None, "include_archived": True, "parent": parent,
+                                                     "parents": encode(parents), "active_only": active_only}))
+
+    def drawing_claims(self, identifier):
+        if identifier not in self.claimed_entities:
+            claimed = {source for (entity_ids,) in self.db.execute(
+                "SELECT json_extract(data, '$.sourceEntityIds') FROM registry WHERE kind='part' "
+                "AND json_extract(data, '$.sourceDrawingKey')=?", (identifier,)) for source in json.loads(entity_ids)}
+            entities = self.drawing_entities(identifier)
+            for part in self.scoped_parts(self.drawings[identifier]):
+                paths = legacy_part_selection_paths(part, entities)
+                if paths and same_part_geometry(paths, part["paths"]):
+                    claimed.update(entity["id"] for entity in part["entities"])
+            self.claimed_entities[identifier] = claimed
+        return self.claimed_entities[identifier]
+
+    def drawing_outlines(self, identifier):
+        if identifier not in self.outlines:
+            by_signature = defaultdict(list)
+            entities = [{field: value for field, value in entity.items() if field != "reference"}
+                        for entity in self.drawing_entities(identifier).values()]
+            try:
+                prepared = prepare_design(entities)
+            except (ValueError, PlotterError):
+                prepared = {"paths": [], "sourceIds": []}
+            for path, source_ids in zip(prepared["paths"], prepared["sourceIds"], strict=True):
+                outline = legacy_outline(path)
+                if outline:
+                    signature, vertices = outline
+                    by_signature[signature].append((vertices, source_ids))
+            self.outlines[identifier] = by_signature
+        return self.outlines[identifier]
+
+    def outline_origin(self, part, candidates):
+        closed = [path for path in part["paths"] if path["closed"]]
+        outline = legacy_outline(closed[0]) if len(closed) == 1 else None
+        if not outline:
+            return {}
+        signature, vertices = outline
+        ids = {entity["id"] for entity in part["entities"]}
+        matches = []
+        for identifier, scope in candidates:
+            if not scope:
+                continue
+            for source, source_ids in self.drawing_outlines(identifier).get(signature, ()):
+                shared_ids = len(ids.intersection(source_ids))
+                # Without matching IDs, require a distinctive single contour in the same folder.
+                if not shared_ids and (scope != 2 or len(part["paths"]) != 1 or len(vertices) < 5):
+                    continue
+                if not congruent_legacy_outlines(vertices, source):
+                    continue
+                matches.append(((shared_ids > 0, scope, shared_ids), identifier, source_ids))
+        if not matches:
+            return {}
+        best = max(rank for rank, _, _ in matches)
+        leaders = [(identifier, ids) for rank, identifier, ids in matches if rank == best]
+        if len(leaders) != 1:
+            return {}
+        identifier, source_ids = leaders[0]
+        if not best[0] and set(source_ids) <= self.drawing_claims(identifier):
+            return {}
+        return {"sourceDrawingKey": identifier, "sourceEntityIds": list(dict.fromkeys(source_ids))}
+
+    def origin(self, part):
+        candidates = [(identifier, self.scope(part["parent"], parent)) for identifier, parent in self.drawings.items()]
+        for scope in (2, 1):
+            matches = []
+            for identifier, rank in candidates:
+                if rank != scope:
+                    continue
+                paths = legacy_part_selection_paths(part, self.drawing_entities(identifier))
+                if paths and same_part_geometry(paths, part["paths"]):
+                    matches.append(identifier)
+            if len(matches) > 1:
+                return {}
+            if matches:
+                return {"sourceDrawingKey": matches[0], "sourceEntityIds": [entity["id"] for entity in part["entities"]]}
+        return self.outline_origin(part, candidates)
+
+
+def restore_part_labels(workspace, source, *, check_geometry=False, refresh=False):
+    if refresh:
+        workspace = {**workspace, "paths": [
+            {field: value for field, value in path.items() if field not in PART_LABEL_FIELDS}
+            for path in workspace["paths"]
+        ]}
     originals = paths_by_part(source)
     labels = {}
     for number, actual in paths_by_part(workspace["paths"]).items():
@@ -492,11 +848,17 @@ class ProductionStore:
                 self.initialize(db)
             elif version != SCHEMA_VERSION:
                 raise ValueError("Версия базы реестра не поддерживается этой версией Plotter.")
-            # This additive table leaves version 1 registries readable by older releases.
+            # Additive tables leave version 1 registries readable by older releases.
             if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='kit_layouts'").fetchone() is None:
                 db.execute(KIT_LAYOUT_SCHEMA)
             if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='cut_statistics'").fetchone() is None:
                 db.execute(CUT_STATISTICS_SCHEMA)
+            if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='registry_settings'").fetchone() is None:
+                db.execute(REGISTRY_SETTINGS_SCHEMA)
+            if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='order_product_drawings'").fetchone() is None:
+                db.execute(ORDER_PRODUCT_DRAWINGS_SCHEMA)
+            if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='part_pairs'").fetchone() is None:
+                db.execute(PART_PAIRS_SCHEMA)
             db.execute("BEGIN IMMEDIATE" if write else "BEGIN")
             yield db
             db.commit()
@@ -534,6 +896,64 @@ class ProductionStore:
         if row is None:
             raise RecordNotFound("Запись в реестре не найдена.")
         return {**dict.fromkeys(REGISTRY_TIMESTAMP_FIELDS), **row_data(row)}
+
+    @staticmethod
+    def read_cad_developers(db):
+        row = db.execute("SELECT data FROM registry_settings WHERE key='cad-developers'").fetchone()
+        return json.loads(row["data"]) if row else None
+
+    def initialize_cad_developers(self, db):
+        current = self.read_cad_developers(db)
+        if current is not None:
+            return current
+        signatures = db.execute(REGISTRY_SUBTREE + """
+            SELECT json_extract(data, '$.partLegend.developer') FROM registry
+            WHERE kind='part' AND json_type(data, '$.partLegend.developer')='text'
+            AND id NOT IN (SELECT id FROM registry_subtree)
+            ORDER BY json_extract(data, '$.createdAt'), id
+        """, {"root": None, "include_archived": True})
+        names = {}
+        for (signature,) in signatures:
+            candidate = signature.strip()
+            if candidate:
+                names.setdefault(candidate.casefold(), candidate)
+        initial = {"names": sorted(names.values(), key=str.casefold), "defaultName": ""}
+        db.execute("INSERT INTO registry_settings VALUES ('cad-developers', ?)", (encode(initial),))
+        return initial
+
+    def cad_developers(self):
+        with self.connect() as db:
+            current = self.read_cad_developers(db)
+            if current is not None:
+                return current
+        with self.connect(write=True) as db:
+            return self.initialize_cad_developers(db)
+
+    def update_cad_developers(self, payload):
+        action = payload.get("action")
+        if action not in ("remember", "set-default", "remove"):
+            raise ValueError("Выберите действие со справочником разработчиков.")
+        value = payload.get("name")
+        candidate = value.strip() if isinstance(value, str) else value
+        if candidate != "" or action != "set-default":
+            candidate = name(candidate, "имя разработчика")
+        key_name = candidate.casefold()
+        with self.connect(write=True) as db:
+            current = self.initialize_cad_developers(db)
+            names = {stored.casefold(): stored for stored in current["names"]}
+            default = current["defaultName"]
+            if action == "remove":
+                names.pop(key_name, None)
+                if default.casefold() == key_name:
+                    default = ""
+            else:
+                canonical = names.setdefault(key_name, candidate) if candidate else ""
+                if action == "set-default":
+                    default = canonical
+            updated = {"names": sorted(names.values(), key=str.casefold), "defaultName": default}
+            if updated != current:
+                db.execute("UPDATE registry_settings SET data=? WHERE key='cad-developers'", (encode(updated),))
+            return updated
 
     @staticmethod
     def model_attachment(db, drawing_id):
@@ -574,7 +994,7 @@ class ProductionStore:
             for slot in db.execute("SELECT * FROM kit_layouts ORDER BY kit_id, width_mm, quantity"):
                 kit_id = slot["kit_id"]
                 if kit_id not in bases:
-                    bases[kit_id] = self.kit_layout_basis(db, self.layout_kit(db, kit_id))
+                    bases[kit_id] = self.kit_layout_basis(db, self.layout_kit(db, kit_id, active_only=False))
                 layouts.append({"kitId": kit_id, "widthMm": slot["width_mm"], "quantity": slot["quantity"],
                                 "revision": slot["revision"], "basis": slot["basis"], "valid": slot["basis"] == bases[kit_id],
                                 "workspace": json.loads(slot["data"])})
@@ -585,8 +1005,9 @@ class ProductionStore:
                 models = [{"id": row["id"], "data": b64encode(row["data"]).decode("ascii")}
                           for row in db.execute("SELECT id, data FROM sketchup_models WHERE EXISTS "
                                                 "(SELECT 1 FROM drawing_models WHERE model_id=sketchup_models.id) ORDER BY id")]
-            return {"version": REGISTRY_BACKUP_VERSION, "entries": entries, "kitLayouts": layouts,
-                    "models": models, "drawingModels": links}
+            pairs = [list(row) for row in db.execute("SELECT * FROM part_pairs ORDER BY first_id, second_id")]
+            return {"version": REGISTRY_BACKUP_VERSION if pairs else 1, "entries": entries, "kitLayouts": layouts,
+                    "models": models, "drawingModels": links, **({"partPairs": pairs} if pairs else {})}
 
     @staticmethod
     def check_registry_restore_references(db, records, revisions):
@@ -606,9 +1027,11 @@ class ProductionStore:
                     raise WorkspaceConflict("Резервная копия изменяет тип или удаляет деталь или комплект из существующего раскроя.")
 
     def restore_registry(self, snapshot):
-        backup_object(snapshot, {"version", "entries", "kitLayouts", "models", "drawingModels"})
-        if type(snapshot["version"]) is not int or snapshot["version"] != REGISTRY_BACKUP_VERSION:
+        version = object_value(snapshot).get("version")
+        if type(version) is not int or version not in (1, REGISTRY_BACKUP_VERSION):
             raise ValueError("Версия резервной копии реестра не поддерживается.")
+        fields = {"version", "entries", "kitLayouts", "models", "drawingModels"}
+        backup_object(snapshot, fields | ({"partPairs"} if version == REGISTRY_BACKUP_VERSION else set()))
         total_bytes = 0
 
         def account(size):
@@ -630,6 +1053,7 @@ class ProductionStore:
             account(len(data.encode("utf-8")) + len(record["name"].encode("utf-8")) + 128)
             records[identifier], contents[identifier] = record, data
         ordered = tree_order(records)
+        drawing_keys = set()
         for record in records.values():
             parent = record["parent"]
             if parent is not None and records[parent]["kind"] != "folder":
@@ -637,6 +1061,25 @@ class ProductionStore:
             if record["kind"] == "kit" and any(records.get(member["id"], {}).get("kind") != "part"
                                                 for member in record["data"]["members"]):
                 raise ValueError("Комплект ссылается на отсутствующую деталь резервной копии.")
+            if record["kind"] == "drawing":
+                source_key = record["data"].get("sourceDrawingKey", record["id"])
+                if source_key in drawing_keys:
+                    raise ValueError("В резервной копии повторяется идентификатор исходного чертежа.")
+                drawing_keys.add(source_key)
+
+        pairs = set()
+        raw_pairs = snapshot.get("partPairs", [])
+        if not isinstance(raw_pairs, list):
+            raise ValueError("Некорректный список пар в резервной копии реестра.")
+        for pair in raw_pairs:
+            if not isinstance(pair, list) or len(pair) != 2:
+                raise ValueError("Некорректная пара деталей в резервной копии реестра.")
+            endpoints = tuple(sorted(map(key, pair)))
+            if (endpoints[0] == endpoints[1] or endpoints in pairs
+                    or any(records.get(identifier, {}).get("kind") != "part" for identifier in endpoints)):
+                raise ValueError("Некорректная пара деталей в резервной копии реестра.")
+            account(sum(map(len, endpoints)) + 8)
+            pairs.add(endpoints)
 
         slots = {}
         for slot in backup_list(snapshot["kitLayouts"]):
@@ -692,6 +1135,7 @@ class ProductionStore:
                     raise WorkspaceConflict("Модель из копии совпадает по идентификатору с временной моделью в текущем реестре.")
             db.execute("DELETE FROM drawing_models")
             db.execute("DELETE FROM kit_layouts")
+            db.execute("DELETE FROM part_pairs")
             for identifier in ordered:
                 record = records[identifier]
                 old = revisions.get(identifier)
@@ -705,9 +1149,10 @@ class ProductionStore:
                              backup_revision(record["revision"], old["revision"] if old else None), data))
             db.execute("PRAGMA defer_foreign_keys=ON")
             db.executemany("DELETE FROM registry WHERE id=?", ((identifier,) for identifier in revisions.keys() - records.keys()))
+            db.executemany("INSERT INTO part_pairs VALUES (?, ?)", sorted(pairs))
             for selector, slot in slots.items():
                 kit_id, width, amount = selector
-                kit = self.layout_kit(db, kit_id)
+                kit = self.layout_kit(db, kit_id, active_only=False)
                 current_basis = self.kit_layout_basis(db, kit)
                 draft, basis = slot["workspace"], slot["basis"]
                 if slot["valid"]:
@@ -730,11 +1175,53 @@ class ProductionStore:
                 raise WorkspaceConflict("Резервная копия оставляет несвязанные записи в текущем реестре.")
         return {"entries": len(records)}
 
+    @staticmethod
+    def active_part_pairs(db):
+        pairs = defaultdict(list)
+        rows = db.execute(REGISTRY_SUBTREE + """
+            SELECT first_id, second_id FROM part_pairs
+            WHERE first_id NOT IN (SELECT id FROM registry_subtree)
+              AND second_id NOT IN (SELECT id FROM registry_subtree)
+            ORDER BY first_id, second_id
+        """, {"root": None, "include_archived": True})
+        for first, second in rows:
+            pairs[first].append(second)
+            pairs[second].append(first)
+        return pairs
+
+    @classmethod
+    def add_pair_summaries(cls, db, entries):
+        pairs = cls.active_part_pairs(db)
+        for entry in entries:
+            if entry["id"] in pairs:
+                entry["pairedPartIds"] = pairs[entry["id"]]
+
+    def update_part_pairs(self, payload):
+        anchor = key(payload.get("id"))
+        values = [payload.get(field, []) for field in ("add", "remove")]
+        if not all(isinstance(value, list) for value in values):
+            raise ValueError("Передайте списки деталей для связи.")
+        add, remove = (set(map(key, value)) for value in values)
+        if anchor in add | remove or add & remove:
+            raise ValueError("Выберите разные детали для связи.")
+        with self.connect(write=True) as db:
+            active = {row[0] for row in db.execute(REGISTRY_SUBTREE + """
+                SELECT id FROM registry WHERE kind='part' AND id NOT IN (SELECT id FROM registry_subtree)
+            """, {"root": None, "include_archived": True})}
+            if not ({anchor} | add) <= active:
+                raise ValueError("Связать можно только доступные детали реестра.")
+            db.executemany("DELETE FROM part_pairs WHERE first_id=? AND second_id=?",
+                           (sorted((anchor, partner)) for partner in remove))
+            db.executemany("INSERT INTO part_pairs VALUES (?, ?) ON CONFLICT DO NOTHING",
+                           (sorted((anchor, partner)) for partner in add))
+            return {"id": anchor, "pairedPartIds": self.active_part_pairs(db).get(anchor, [])}
+
     def registry(self, record_id=None):
         with self.connect() as db:
             if record_id is not None:
                 entry = self.registry_record(db, record_id)
                 if entry["kind"] == "kit":
+                    entry["members"] = self.active_kit_members(entry, self.registry_subtree(db, include_archived=True))
                     slots = db.execute("SELECT width_mm, quantity, revision, basis FROM kit_layouts "
                                        "WHERE kit_id=? ORDER BY width_mm, quantity", (entry["id"],)).fetchall()
                     basis = self.kit_layout_basis(db, entry) if slots else None
@@ -742,11 +1229,93 @@ class ProductionStore:
                                          "revision": slot["revision"], "valid": slot["basis"] == basis} for slot in slots]
                 elif entry["kind"] == "drawing":
                     entry.update(self.model_attachment(db, entry["id"]))
+                elif entry["kind"] == "part":
+                    self.add_pair_summaries(db, [entry])
                 return entry
             rows = db.execute(REGISTRY_SUBTREE + "SELECT " + REGISTRY_SUMMARY_COLUMNS +
                               "FROM registry WHERE id NOT IN (SELECT id FROM registry_subtree)",
                               {"root": None, "include_archived": True})
-            return {"entries": sorted(map(row_data, rows), key=lambda r: (r["name"].casefold(), r["id"]))}
+            entries = sorted(map(row_data, rows), key=lambda r: (r["name"].casefold(), r["id"]))
+            self.add_pair_summaries(db, entries)
+            return {"entries": entries}
+
+    def legacy_drawing_parts(self, db, drawing, *, active_only=False, origins=None):
+        origins = origins or LegacyDrawingOrigins(db)
+        for part in origins.scoped_parts(drawing["parent"], active_only=active_only):
+            origin = origins.origin(part)
+            if origin.get("sourceDrawingKey") == drawing["id"]:
+                yield {**part, **origin}
+
+    def drawing_parts(self, record_id=None, source_key=None):
+        with self.connect() as db:
+            drawing = None
+            if record_id is not None:
+                drawing = self.registry_record(db, record_id)
+                if drawing["kind"] != "drawing":
+                    raise ValueError("Выберите исходный чертёж.")
+                if self.registry_entry_in_trash(db, drawing["id"]):
+                    return {"entries": []}
+                source_key = drawing.get("sourceDrawingKey", drawing["id"])
+            source_key = key(source_key)
+            rows = db.execute(REGISTRY_SUBTREE + """
+                SELECT id, kind, parent, name, revision, json_extract(data, '$.sourceEntityIds') AS sourceEntityIds
+                FROM registry WHERE kind='part' AND json_extract(data, '$.sourceDrawingKey')=:source_key
+                AND id NOT IN (SELECT id FROM registry_subtree)
+            """, {"root": None, "include_archived": True, "source_key": source_key})
+            entries = [{**dict(row), "sourceEntityIds": json.loads(row["sourceEntityIds"])} for row in rows]
+            if drawing and "sourceDrawingKey" not in drawing:
+                entries.extend({field: part[field] for field in ("id", "kind", "parent", "name", "revision", "sourceEntityIds")}
+                               for part in self.legacy_drawing_parts(db, drawing, active_only=True))
+            self.add_pair_summaries(db, entries)
+            return {"entries": sorted(entries, key=lambda entry: (entry["name"].casefold(), entry["id"]))}
+
+    def remember_registry_origin(self, db, entry, origins=None):
+        if "sourceDrawingKey" in entry:
+            return
+        origins = origins or LegacyDrawingOrigins(db)
+        if entry["kind"] == "drawing":
+            parts = [(part["id"], part) for part in self.legacy_drawing_parts(db, entry, origins=origins)]
+        elif entry["kind"] == "part":
+            origin = origins.origin(entry)
+            parts = [(entry["id"], origin)] if origin else ()
+        elif entry["kind"] == "folder":
+            for identifier, kind in self.registry_subtree(db, entry["id"]).items():
+                if kind in ("drawing", "part"):
+                    self.remember_registry_origin(db, self.registry_record(db, identifier), origins)
+            return
+        else:
+            return
+        for identifier, origin in parts:
+            db.execute("UPDATE registry SET data=json_set(data, '$.sourceDrawingKey', ?, '$.sourceEntityIds', json(?)) "
+                       "WHERE id=?", (origin["sourceDrawingKey"], encode(origin["sourceEntityIds"]), identifier))
+
+    def registry_source(self, db, kind, payload, old):
+        fields = "sourceDrawingKey", "sourceEntityIds"
+        if kind == "part":
+            if not any(field in payload for field in fields):
+                if not old:
+                    return {}
+                if "sourceDrawingKey" in old:
+                    return {field: old[field] for field in fields}
+                return LegacyDrawingOrigins(db).origin(old)
+            source = key(payload.get("sourceDrawingKey"))
+            if old and old.get("sourceDrawingKey", source) != source:
+                raise WorkspaceConflict("У детали уже есть другой исходный чертёж.")
+            return {"sourceDrawingKey": source, "sourceEntityIds": registry_source_entity_ids(payload.get("sourceEntityIds"))}
+        if old:
+            if "sourceDrawingKey" in payload and key(payload["sourceDrawingKey"]) != old.get("sourceDrawingKey", old["id"]):
+                raise WorkspaceConflict("Исходный идентификатор сохранённого чертежа изменился.")
+            if "sourceDrawingKey" in old:
+                return {"sourceDrawingKey": old["sourceDrawingKey"]}
+            self.remember_registry_origin(db, old)
+            return {"sourceDrawingKey": old["id"]} if "entities" in payload else {}
+        if "sourceDrawingKey" in payload:
+            source = key(payload["sourceDrawingKey"])
+            if db.execute("SELECT 1 FROM registry WHERE kind='drawing' "
+                          "AND COALESCE(json_extract(data, '$.sourceDrawingKey'), id)=?", (source,)).fetchone():
+                raise WorkspaceConflict("Чертёж с этим исходным идентификатором уже сохранён.")
+            return {"sourceDrawingKey": source}
+        return {}
 
     def registry_trash(self):
         with self.connect() as db:
@@ -816,14 +1385,17 @@ class ProductionStore:
             else:
                 record_id = uid()
             self.validate_registry_parent(db, parent, (record_id,))
+            annotation_offset = (0, 0)
             if kind == "folder":
+                if old and (old["parent"] != parent or old.get("model") and payload.get("model") is not True):
+                    self.remember_registry_origin(db, old)
                 data = {"model": payload.get("model") is True}
                 if "color" in payload:
                     data["color"] = registry_folder_color(payload["color"])
                 elif old is not None and "color" in old:
                     data["color"] = old["color"]
             elif kind == "kit":
-                data = {"members": self.members(db, payload.get("members", old and old["members"]), ("part",))}
+                data = {"members": self.save_kit_members(db, payload, old)}
             elif old is not None and "entities" not in payload:
                 data = {field: old[field] for field in ("entities", "warnings", "paths", "pattern", "patterns") if field in old}
             else:
@@ -851,15 +1423,30 @@ class ProductionStore:
                     if not any(path["closed"] for path in prepared["paths"]):
                         raise ValueError("Для детали выделите замкнутую кромку и её внутренние контуры.")
                     data.update(paths=prepared["paths"], warnings=prepared["warnings"][:32])
-            if kind == "part":
+            if kind == "drawing":
+                if "developer" in payload:
+                    data["developer"] = developer_name(payload["developer"])
+                elif old and "developer" in old:
+                    data["developer"] = old["developer"]
+            elif kind == "part":
                 old_legend = old.get("partLegend") if old else None
-                legend = old_legend if moving else part_legend(payload.get("partLegend", old_legend))
+                legend = old_legend if moving else part_legend(payload.get("partLegend", old_legend), old_legend)
                 if legend is not None:
                     data["partLegend"] = legend
                 if not moving:
                     if "entities" not in payload:
                         prepared = prepare_design(data["entities"])
                     data["entities"], data["paths"] = center_part_geometry(data["entities"], prepared)
+                    if prepared["paths"] and ("cadAnnotations" in payload or "entities" not in payload):
+                        # The first sampled point moves by the same translation as the part annotations.
+                        before = prepared["paths"][0]["points"][0]
+                        after = data["paths"][0]["points"][0]
+                        annotation_offset = tuple(saved - raw for raw, saved in zip(before, after, strict=True))
+            if kind in ("drawing", "part"):
+                if "cadAnnotations" in payload or old and "cadAnnotations" in old:
+                    values = payload["cadAnnotations"] if "cadAnnotations" in payload else old["cadAnnotations"]
+                    data["cadAnnotations"] = cad_annotations(values, data["entities"], offset=annotation_offset)
+                data.update(self.registry_source(db, kind, payload, old))
             data["updatedAt"] = utc_now()
             if old is None:
                 data["createdAt"] = data["updatedAt"]
@@ -890,12 +1477,15 @@ class ProductionStore:
                     raise RecordNotFound("Модель не найдена. Импортируйте файл SketchUp ещё раз.")
                 db.execute("INSERT INTO drawing_models VALUES (?, ?, ?) ON CONFLICT(drawing_id) DO UPDATE "
                            "SET model_id=excluded.model_id, markup=excluded.markup", (record_id, model_id, state))
-            return {**self.registry_record(db, record_id), **self.model_attachment(db, record_id)}
+            entry = self.registry_record(db, record_id)
+            if kind == "kit":
+                entry["members"] = self.active_kit_members(entry, self.registry_subtree(db, include_archived=True))
+            return {**entry, **self.model_attachment(db, record_id)}
 
     def active_registry_selection_roots(self, db, selection):
         if not isinstance(selection, list) or not selection:
             raise ValueError("Выберите записи реестра.")
-        records = {row["id"]: row for row in db.execute("SELECT id, parent, revision FROM registry")}
+        records = {row["id"]: row for row in db.execute("SELECT id, kind, parent, revision FROM registry")}
         unavailable = self.registry_subtree(db, include_archived=True)
         selected = {}
         for item in selection:
@@ -928,12 +1518,16 @@ class ProductionStore:
             self.validate_registry_parent(db, parent, (record["id"] for record in roots))
             now = utc_now()
             result = []
-            for record in roots:
-                if record["parent"] != parent:
-                    row = db.execute("UPDATE registry SET parent=?, revision=revision+1, "
-                                     "data=json_set(data, '$.updatedAt', ?) WHERE id=? RETURNING " + REGISTRY_SUMMARY_COLUMNS,
-                                     (parent, now, record["id"])).fetchone()
-                    result.append(row_data(row))
+            moving = [record for record in roots if record["parent"] != parent]
+            origins = LegacyDrawingOrigins(db)
+            for record in moving:
+                if record["kind"] in ("drawing", "part", "folder"):
+                    self.remember_registry_origin(db, self.registry_record(db, record["id"]), origins)
+            for record in moving:
+                row = db.execute("UPDATE registry SET parent=?, revision=revision+1, "
+                                 "data=json_set(data, '$.updatedAt', ?) WHERE id=? RETURNING " + REGISTRY_SUMMARY_COLUMNS,
+                                 (parent, now, record["id"])).fetchone()
+                result.append(row_data(row))
             return {"entries": result}
 
     def copy_registry_selection(self, payload):
@@ -950,11 +1544,18 @@ class ProductionStore:
                     JOIN copy_sources ON registry.parent=copy_sources.id
                     WHERE registry.id NOT IN (SELECT id FROM registry_subtree)
                 )
-                SELECT registry.id, registry.kind, registry.parent, registry.name, copy_sources.depth
+                SELECT registry.id, registry.kind, registry.parent, registry.name, copy_sources.depth,
+                       json_extract(registry.data, '$.sourceDrawingKey') AS sourceDrawingKey
                 FROM registry JOIN copy_sources ON registry.id=copy_sources.id
                 ORDER BY copy_sources.depth, registry.rowid
             """, {"root": None, "include_archived": True, "roots": encode(root_ids)}).fetchall()
             copied_ids = {row["id"]: uid() for row in rows}
+            drawing_keys = {row["sourceDrawingKey"] or row["id"]: copied_ids[row["id"]]
+                            for row in rows if row["kind"] == "drawing"}
+            origins = LegacyDrawingOrigins(db)
+            for row in rows:
+                if row["kind"] in ("drawing", "part") and row["sourceDrawingKey"] is None:
+                    self.remember_registry_origin(db, self.registry_record(db, row["id"]), origins)
             names = {row["name"].casefold() for row in db.execute(
                 "SELECT name FROM registry WHERE parent IS ? "
                 "AND json_type(data, '$.trashedAt') IS NULL AND json_type(data, '$.archivedAt') IS NULL", (parent,))}
@@ -982,11 +1583,24 @@ class ProductionStore:
                     db.execute("UPDATE registry SET data=json_set(data, '$.members', json(?)) WHERE id=?",
                                (encode(members), copied_id))
                     kits.append((kit, copied_id))
-                if row["kind"] == "drawing" and has_models:
-                    db.execute("INSERT INTO drawing_models SELECT ?, model_id, markup FROM drawing_models WHERE drawing_id=?",
-                               (copied_id, old_id))
+                if row["kind"] == "drawing":
+                    db.execute("UPDATE registry SET data=json_set(data, '$.sourceDrawingKey', ?) WHERE id=?",
+                               (copied_id, copied_id))
+                    if has_models:
+                        db.execute("INSERT INTO drawing_models SELECT ?, model_id, markup FROM drawing_models WHERE drawing_id=?",
+                                   (copied_id, old_id))
+                elif row["kind"] == "part" and drawing_keys:
+                    source_key, = db.execute("SELECT json_extract(data, '$.sourceDrawingKey') FROM registry WHERE id=?",
+                                             (old_id,)).fetchone()
+                    if source_key in drawing_keys:
+                        db.execute("UPDATE registry SET data=json_set(data, '$.sourceDrawingKey', ?) WHERE id=?",
+                                   (drawing_keys[source_key], copied_id))
             for kit, copied_id in kits:
                 self.copy_kit_layouts(db, kit, self.layout_kit(db, copied_id))
+            pairs = db.execute("SELECT first_id, second_id FROM part_pairs").fetchall()
+            db.executemany("INSERT INTO part_pairs VALUES (?, ?)",
+                           (sorted((copied_ids[first], copied_ids[second])) for first, second in pairs
+                            if first in copied_ids and second in copied_ids))
             result = [row_data(db.execute("SELECT " + REGISTRY_SUMMARY_COLUMNS + "FROM registry WHERE id=?",
                                           (copied_ids[identifier],)).fetchone()) for identifier in root_ids]
             return {"entries": result}
@@ -1057,6 +1671,7 @@ class ProductionStore:
             entry = self.require_trashed_registry_entry(db, payload)
             parent = entry["parent"]
             if parent is not None and self.registry_entry_in_trash(db, parent):
+                self.remember_registry_origin(db, entry)
                 parent = None
             db.execute("UPDATE registry SET parent=?, revision=revision+1, "
                        "data=json_remove(json_set(data, '$.updatedAt', ?), '$.trashedAt') WHERE id=?",
@@ -1081,7 +1696,7 @@ class ProductionStore:
         return {row["id"]: row["kind"] for row in rows}
 
     def purge_registry_records(self, db, records):
-        models, members = self.registry_delete_references(db, records)
+        models, members = self.registry_delete_references(db, records, history_only=True)
         retained = models | members
         if retained:
             parents = dict(db.execute("SELECT id, parent FROM registry"))
@@ -1099,11 +1714,14 @@ class ProductionStore:
                 ((now, identifier) for identifier in retained),
             )
         deleted = {identifier: kind for identifier, kind in records.items() if identifier not in retained}
+        db.executemany("DELETE FROM part_pairs WHERE first_id=? OR second_id=?",
+                       ((identifier, identifier) for identifier in retained if records[identifier] == "part"))
+        self.prune_deleted_kit_members(db, deleted)
         self.delete_registry_records(db, deleted)
         return {"deleted": len(deleted), **({"retained": len(retained)} if retained else {})}
 
     @staticmethod
-    def registry_delete_references(db, records):
+    def registry_delete_references(db, records, *, history_only=False):
         kinds = set(records.values())
         models, members = set(), set()
         if "folder" in kinds:
@@ -1112,9 +1730,24 @@ class ProductionStore:
             for row in db.execute("SELECT data FROM cuts"):
                 members.update(member["id"] for member in json.loads(row["data"]).get("members", ()))
             for row in db.execute("SELECT id, data FROM registry WHERE kind='kit'"):
-                if row["id"] not in records or row["id"] in members:
+                if row["id"] in members or (not history_only and row["id"] not in records):
                     members.update(member["id"] for member in json.loads(row["data"]).get("members", ()))
         return records.keys() & models, records.keys() & members
+
+    @staticmethod
+    def prune_deleted_kit_members(db, deleted):
+        parts = {identifier for identifier, kind in deleted.items() if kind == "part"}
+        if not parts:
+            return
+        now = utc_now()
+        for row in db.execute("SELECT id, data FROM registry WHERE kind='kit'"):
+            if row["id"] in deleted:
+                continue
+            data = json.loads(row["data"])
+            members = [member for member in data["members"] if member["id"] not in parts]
+            if members != data["members"]:
+                db.execute("UPDATE registry SET revision=revision+1, data=? WHERE id=?",
+                           (encode({**data, "members": members, "updatedAt": now}), row["id"]))
 
     @staticmethod
     def delete_registry_records(db, records):
@@ -1131,8 +1764,8 @@ class ProductionStore:
                            "(SELECT 1 FROM drawing_models WHERE model_id=sketchup_models.id)",
                            ((identifier,) for identifier in attached))
 
-    def members(self, db, values, allowed):
-        if not isinstance(values, list) or not 0 < len(values) <= MAX_ENTITIES:
+    def members(self, db, values, allowed, *, allow_empty=False):
+        if not isinstance(values, list) or len(values) > MAX_ENTITIES or (not values and not allow_empty):
             raise ValueError("Выберите детали или комплекты и укажите количество.")
         members = {}
         for raw in values:
@@ -1144,10 +1777,36 @@ class ProductionStore:
             members[record_id] = quantity(members.get(record_id, 0) + quantity(member.get("quantity")))
         return [{"id": record_id, "quantity": amount} for record_id, amount in members.items()]
 
-    def expand_parts(self, db, members, multiplier=1, *, part_records=None):
+    @staticmethod
+    def active_kit_members(kit, unavailable):
+        if kit["id"] in unavailable:
+            return kit["members"]
+        return [member for member in kit["members"] if member["id"] not in unavailable]
+
+    def save_kit_members(self, db, payload, old):
+        if old and "members" not in payload:
+            return old["members"]
+        members = self.members(db, payload.get("members"), ("part",), allow_empty=old is not None)
+        unavailable = self.registry_subtree(db, include_archived=True)
+        old_members = old["members"] if old else []
+        hidden = {member["id"] for member in old_members if member["id"] in unavailable}
+        if any(member["id"] in unavailable and member["id"] not in hidden for member in members):
+            raise WorkspaceConflict("Сначала восстановите деталь из корзины.")
+        if not hidden:
+            return members
+        active = iter(member for member in members if member["id"] not in hidden)
+        combined = [member if member["id"] in hidden else next(active, None) for member in old_members]
+        result = [member for member in combined if member is not None]
+        result.extend(active)
+        if len(result) > MAX_ENTITIES:
+            raise ValueError("Слишком много деталей в комплекте.")
+        return result
+
+    def expand_parts(self, db, members, multiplier=1, *, part_records=None, active_only=False):
         paths, part_number, point_count = [], 0, 0
         products = {None: None}
         numbers_by_part = defaultdict(list)
+        unavailable = self.registry_subtree(db, include_archived=True) if active_only else {}
 
         def product_name(parent):
             ancestors = []
@@ -1165,7 +1824,8 @@ class ProductionStore:
         for member in members:
             entry = self.registry_record(db, member["id"])
             repeats = quantity(member["quantity"] * multiplier)
-            details = entry["members"] if entry["kind"] == "kit" else [{"id": entry["id"], "quantity": 1}]
+            details = (self.active_kit_members(entry, unavailable)
+                       if entry["kind"] == "kit" else [{"id": entry["id"], "quantity": 1}])
             for detail in details:
                 part = entry if entry["kind"] == "part" else self.registry_record(db, detail["id"])
                 amount = quantity(detail["quantity"] * repeats)
@@ -1205,10 +1865,120 @@ class ProductionStore:
             path["partDisplayNumber"] = display_numbers[path["partNumber"]]
         return paths
 
-    def collect(self, values):
+    def collect(self, values, *, include_part_pairs=False):
         with self.connect() as db:
             members = self.members(db, values, ("part", "kit"))
-            return {"paths": self.expand_parts(db, members)}
+            records = {}
+            paths = self.expand_parts(db, members, active_only=True, part_records=records)
+            if not include_part_pairs:
+                return {"paths": paths}
+            return {"paths": [{**path, "registryPartId": records[path["partNumber"]]["id"]} for path in paths],
+                    "partPairs": self.layout_part_pairs(db, records, paths)}
+
+    @staticmethod
+    def part_locations(part_ids, paths, fabric):
+        locations = defaultdict(list)
+        seen = set()
+        for path in paths:
+            number = path.get("partNumber")
+            part_id = part_ids.get(number)
+            if not part_id:
+                continue
+            position = str(path.get("partDisplayNumber") or number).split("/", 1)[0]
+            if (part_id, position) not in seen:
+                seen.add((part_id, position))
+                locations[part_id].append({"fabric": fabric, "number": position})
+        return locations
+
+    def pair_details(self, db, part_ids, locations):
+        pairs = self.active_part_pairs(db)
+        if not pairs.keys() & part_ids:
+            return {}
+        names = dict(db.execute("SELECT id, name FROM registry WHERE kind='part'"))
+        return {identifier: [{"id": partner, "name": names[partner],
+                              "locations": locations.get(partner, []), "outside": partner not in locations}
+                             for partner in sorted(pairs[identifier], key=lambda item: (names[item].casefold(), item))]
+                for identifier in part_ids if identifier in pairs}
+
+    def layout_part_pairs(self, db, part_records, paths, fabric=""):
+        ids = {number: part["id"] for number, part in part_records.items()}
+        pairs = self.pair_details(db, set(ids.values()), self.part_locations(ids, paths, fabric))
+        return {number: pairs[identifier] for number, identifier in ids.items() if identifier in pairs}
+
+    def standalone_part_pairs(self, db, paths):
+        records, originals = {}, {}
+        for number, contours in paths_by_part(paths).items():
+            identifiers = {path.get("registryPartId") for path in contours}
+            if number is None or len(identifiers) != 1 or None in identifiers:
+                continue
+            identifier = identifiers.pop()
+            if identifier not in originals:
+                try:
+                    originals[identifier] = self.expand_parts(db, [{"id": identifier, "quantity": 1}], active_only=True)
+                except (ValueError, RecordNotFound):
+                    originals[identifier] = []
+            source = originals[identifier]
+            if source and same_part_geometry(source, contours):
+                records[number] = {"id": identifier}
+        return self.layout_part_pairs(db, records, paths)
+
+    def standalone_workspace_part_pairs(self, workspace):
+        paths = (workspace or {}).get("paths", ())
+        if not any(path.get("registryPartId") for path in paths):
+            return {}
+        with self.connect() as db:
+            return self.standalone_part_pairs(db, paths)
+
+    def cut_registry_ids(self, db, cut, order, paths):
+        if "partRegistryIds" in cut:
+            return {int(number): identifier for number, identifier in cut["partRegistryIds"].items()}
+        # Old layouts have no trusted part IDs. A shared name and contour are not enough
+        # to distinguish different registry entries with identical shapes.
+        records = {}
+        try:
+            source = self.expand_parts(db, cut["members"], order["quantity"], part_records=records)
+        except (ValueError, RecordNotFound):
+            return {}
+        candidates = {}
+        for number, contours in paths_by_part(source).items():
+            part = records[number]
+            candidates.setdefault(part["id"], (part["name"], contours))
+        result = {}
+        for number, contours in paths_by_part(paths).items():
+            if number is None or number > cut["partCount"]:
+                continue
+            title = next((path["partName"] for path in contours if path.get("partName")), None)
+            matches = [identifier for identifier, (name, original) in candidates.items()
+                       if (title is None or name == title) and same_part_geometry(original, contours)]
+            if len(matches) == 1:
+                result[number] = matches[0]
+        return result
+
+    def live_order_part_pairs(self, db, order, cuts):
+        locations, cut_ids = defaultdict(list), {}
+        names = Counter(cut["name"] for cut in cuts)
+        for cut in cuts:
+            record = self.find_workspace(db, cut["id"], "design")
+            if record is None:
+                cut_ids[cut["id"]] = {}
+                continue
+            paths = record["workspace"]["paths"]
+            ids = cut_ids[cut["id"]] = self.cut_registry_ids(db, cut, order, paths)
+            fabric = cut["name"] if names[cut["name"]] == 1 else f'{cut["name"]} · пункт {cut["position"]}'
+            for identifier, values in self.part_locations(ids, paths, fabric).items():
+                locations[identifier].extend(values)
+        detail = self.pair_details(db, {item for ids in cut_ids.values() for item in ids.values()}, locations)
+        return {cut_id: (ids, {identifier: detail[identifier] for identifier in set(ids.values()) if identifier in detail})
+                for cut_id, ids in cut_ids.items()}
+
+    def cut_part_pairs(self, db, cut, order):
+        if order["published"] and cut["released"]:
+            ids, detail = cut.get("partRegistryIds", {}), cut.get("partPairs", {})
+        else:
+            if db.execute("SELECT 1 FROM part_pairs LIMIT 1").fetchone() is None:
+                return {}
+            ids, detail = self.live_order_part_pairs(db, order, self.cuts(db, order["id"]))[cut["id"]]
+        return {int(number): detail[identifier] for number, identifier in ids.items() if identifier in detail}
 
     def kit_layout_basis(self, db, kit, previous_part=None):
         digest = hashlib.sha256(encode(kit["members"]).encode("utf-8"))
@@ -1229,15 +1999,13 @@ class ProductionStore:
         for slot in slots:
             amount = slot["quantity"]
             draft = json.loads(slot["data"])
-            paths = self.expand_parts(db, [{"id": copied_kit["id"], "quantity": amount}])
+            paths = self.expand_parts(db, copied_kit["members"], amount)
             try:
                 check_kit_geometry(paths, draft)
             except ValueError:
                 continue
             draft["source"]["filename"] = self.kit_layout_filename(copied_kit, copied_basis, amount)
-            draft["paths"] = [{key: value for key, value in path.items() if key not in PART_LABEL_FIELDS}
-                              for path in draft["paths"]]
-            draft = restore_part_labels(draft, paths)
+            draft = restore_part_labels(draft, paths, refresh=True)
             db.execute("INSERT INTO kit_layouts VALUES (?, ?, ?, 1, ?, ?)",
                        (copied_kit["id"], slot["width_mm"], amount, copied_basis, encode(draft)))
 
@@ -1245,30 +2013,38 @@ class ProductionStore:
         kits = db.execute("SELECT DISTINCT registry.* FROM registry JOIN kit_layouts ON kit_layouts.kit_id=registry.id, "
                           "json_each(registry.data, '$.members') AS member "
                           "WHERE registry.kind='kit' AND json_extract(member.value, '$.id')=?", (previous_part["id"],)).fetchall()
+        unavailable = self.registry_subtree(db, include_archived=True) if kits else {}
         for row in kits:
             kit = row_data(row)
-            old_basis = self.kit_layout_basis(db, kit, previous_part)
-            basis = self.kit_layout_basis(db, kit)
-            slots = db.execute("SELECT width_mm, quantity, data FROM kit_layouts WHERE kit_id=? AND basis=?",
-                               (kit["id"], old_basis)).fetchall()
-            for slot in slots:
-                amount = slot["quantity"]
-                try:
-                    draft = validate_workspace(json.loads(slot["data"]))
-                    if not draft:
+            compositions = [kit]
+            active_members = self.active_kit_members(kit, unavailable)
+            if active_members != kit["members"]:
+                compositions.append({**kit, "members": active_members})
+            for composition in compositions:
+                old_basis = self.kit_layout_basis(db, composition, previous_part)
+                basis = self.kit_layout_basis(db, composition)
+                slots = db.execute("SELECT width_mm, quantity, data FROM kit_layouts WHERE kit_id=? AND basis=?",
+                                   (kit["id"], old_basis)).fetchall()
+                for slot in slots:
+                    amount = slot["quantity"]
+                    try:
+                        draft = validate_workspace(json.loads(slot["data"]))
+                        if not draft:
+                            continue
+                        paths = self.expand_parts(db, composition["members"], amount)
+                        check_kit_geometry(paths, draft)
+                    except (ValueError, PlotterError):
                         continue
-                    paths = self.expand_parts(db, [{"id": kit["id"], "quantity": amount}])
-                    check_kit_geometry(paths, draft)
-                except (ValueError, PlotterError):
-                    continue
-                draft["source"]["filename"] = self.kit_layout_filename(kit, basis, amount)
-                db.execute("UPDATE kit_layouts SET basis=?, data=? WHERE kit_id=? AND width_mm=? AND quantity=?",
-                           (basis, encode(draft), kit["id"], slot["width_mm"], amount))
+                    draft["source"]["filename"] = self.kit_layout_filename(kit, basis, amount)
+                    db.execute("UPDATE kit_layouts SET basis=?, data=? WHERE kit_id=? AND width_mm=? AND quantity=?",
+                               (basis, encode(draft), kit["id"], slot["width_mm"], amount))
 
-    def layout_kit(self, db, record_id):
+    def layout_kit(self, db, record_id, *, active_only=True):
         kit = self.registry_record(db, record_id)
         if kit["kind"] != "kit":
             raise ValueError("Выберите комплект.")
+        if active_only:
+            kit["members"] = self.active_kit_members(kit, self.registry_subtree(db, include_archived=True))
         return kit
 
     @staticmethod
@@ -1292,15 +2068,15 @@ class ProductionStore:
             basis = self.kit_layout_basis(db, kit)
             slot = self.kit_layout_slot(db, kit["id"], width, amount)
             valid = slot is not None and slot["basis"] == basis
+            records = {}
+            paths = self.expand_parts(db, kit["members"], amount, part_records=records)
             if valid:
-                draft = json.loads(slot["data"])
-                if missing_part_labels(draft):
-                    paths = self.expand_parts(db, [{"id": kit["id"], "quantity": amount}])
-                    draft = restore_part_labels(draft, paths)
+                draft = restore_part_labels(json.loads(slot["data"]), paths, refresh=True)
             else:
-                paths = self.expand_parts(db, [{"id": kit["id"], "quantity": amount}])
                 draft = new_workspace(paths, self.kit_layout_filename(kit, basis, amount), width)
-            return self.kit_layout_result(kit, width, amount, slot["revision"] if slot else 0, draft, valid)
+            result = self.kit_layout_result(kit, width, amount, slot["revision"] if slot else 0, draft, valid)
+            pairs = self.layout_part_pairs(db, records, paths)
+            return {**result, **({"partPairs": pairs} if pairs else {})}
 
     def save_kit_layout(self, payload, verify_layout):
         width, amount = width_mm(payload.get("widthMm")), quantity(payload.get("quantity"))
@@ -1313,15 +2089,18 @@ class ProductionStore:
             draft = validate_workspace(payload.get("workspace"))
             if not draft or draft["source"]["filename"] != self.kit_layout_filename(kit, basis, amount):
                 raise WorkspaceConflict("Состав комплекта изменился. Заново откройте раскладку.")
-            paths = self.expand_parts(db, [{"id": kit["id"], "quantity": amount}])
+            records = {}
+            paths = self.expand_parts(db, kit["members"], amount, part_records=records)
             check_kit_geometry(paths, draft)
             verify_layout(draft, width)
-            draft = restore_part_labels(draft, paths)
+            draft = restore_part_labels(draft, paths, refresh=True)
             revision += 1
             db.execute("INSERT INTO kit_layouts VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(kit_id, width_mm, quantity) "
                        "DO UPDATE SET revision=excluded.revision, basis=excluded.basis, data=excluded.data",
                        (kit["id"], width, amount, revision, basis, encode(draft)))
-            return self.kit_layout_result(kit, width, amount, revision, draft, True)
+            result = self.kit_layout_result(kit, width, amount, revision, draft, True)
+            pairs = self.layout_part_pairs(db, records, paths)
+            return {**result, **({"partPairs": pairs} if pairs else {})}
 
     def seed_kit_layout(self, db, members, multiplier, width, paths, filename, verify_layout):
         if len(members) != 1:
@@ -1330,6 +2109,7 @@ class ProductionStore:
         kit = self.registry_record(db, member["id"])
         if kit["kind"] != "kit":
             return None
+        kit["members"] = self.active_kit_members(kit, self.registry_subtree(db, include_archived=True))
         amount = quantity(member["quantity"] * multiplier)
         slots = db.execute("SELECT width_mm, basis, data FROM kit_layouts WHERE kit_id=? AND quantity=? "
                            "AND (? IS NULL OR width_mm=?) ORDER BY rowid DESC", (kit["id"], amount, width, width))
@@ -1347,19 +2127,54 @@ class ProductionStore:
                 verify_layout(draft, slot["width_mm"])
             except ValueError:
                 continue
-            draft = restore_part_labels(draft, paths)
+            draft = restore_part_labels(draft, paths, refresh=True)
             return {**draft, "source": {**draft["source"], "filename": filename}}
         return None
 
     @staticmethod
+    def read_order_product_drawing(db, order_id, *, include_data=True):
+        fields = "name, content_type AS contentType, width, height, length(data) AS sizeBytes"
+        if include_data:
+            fields += ", data"
+        row = db.execute(f"SELECT {fields} FROM order_product_drawings WHERE order_id=?", (order_id,)).fetchone()
+        return dict(row) if row is not None else None
+
+    def order_product_drawing(self, order_id, *, published_only=False):
+        with self.connect() as db:
+            order = self.order_header(db, order_id)
+            if published_only and not order["published"]:
+                raise RecordNotFound("Наряд ещё не отправлен оператору.")
+            return self.read_order_product_drawing(db, order["id"])
+
+    @staticmethod
+    def put_order_product_drawing(db, order_id, payload):
+        if "productDrawing" not in payload:
+            return False
+        value = payload["productDrawing"]
+        if value is None:
+            cursor = db.execute("DELETE FROM order_product_drawings WHERE order_id=?", (order_id,))
+        else:
+            cursor = db.execute("""
+                INSERT INTO order_product_drawings VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT(order_id) DO UPDATE SET name=excluded.name, content_type=excluded.content_type,
+                    width=excluded.width, height=excluded.height, data=excluded.data
+                WHERE (order_product_drawings.name, order_product_drawings.content_type, order_product_drawings.data)
+                    IS NOT (excluded.name, excluded.content_type, excluded.data)
+            """, (order_id, *validate_order_product_drawing(value)))
+        return cursor.rowcount > 0
+
+    @staticmethod
     def order_details(db, order):
-        details = {"placedOn": None, "dueOn": None, "notes": "", "modelId": None, "modelName": None, "quantity": 1,
-                   "designation": "", **order}
+        details = {"placedOn": None, "placedAt": None, "dueOn": None, "notes": "", "modelId": None, "modelName": None,
+                   "quantity": 1, "designation": "", **order}
         if not details["modelName"] and isinstance(details["modelId"], str):
             model = db.execute("SELECT name FROM registry WHERE id=? AND kind='folder' AND json_extract(data, '$.model')=1",
                                (details["modelId"],)).fetchone()
             if model:
                 details["modelName"] = model["name"]
+        drawing = ProductionStore.read_order_product_drawing(db, details["id"], include_data=False)
+        if drawing is not None:
+            details["productDrawing"] = drawing
         return details
 
     @staticmethod
@@ -1385,7 +2200,8 @@ class ProductionStore:
 
     def order_with_cuts(self, db, header):
         cuts = self.cuts(db, header["id"])
-        return {**header, "cuts": cuts, "stats": summarize_cuts(cuts)}
+        return {**header, "cuts": [{key: value for key, value in cut.items() if key not in ("partRegistryIds", "partPairs")}
+                                    for cut in cuts], "stats": summarize_cuts(cuts)}
 
     def orders(self, order_id=None, *, published_only=False):
         with self.connect() as db:
@@ -1436,12 +2252,17 @@ class ProductionStore:
                 if cuts and old["modelId"] != model_id:
                     raise ValueError("Чтобы изменить изделие, сначала удалите пункты раскроя этого наряда.")
                 for cut in cuts:
-                    paths = self.expand_parts(db, cut["members"], amount)
+                    records = {}
+                    paths = self.expand_parts(db, cut["members"], amount, active_only=True, part_records=records)
+                    if not paths:
+                        raise ValueError("В составе раскроя нет доступных деталей.")
                     cut_id = cut["id"]
                     workspace = new_workspace(paths, f"cut-{cut_id}.dxf", cut["widthMm"])
                     record = self.put_workspace(db, cut_id, "design", workspace, self.find_workspace(db, cut_id, "design"))
                     db.execute("UPDATE cuts SET revision=revision+1, data=? WHERE id=?",
-                               (encode(cut_data(cut, prepared=False, released=False, partCount=paths[-1]["partNumber"])), cut_id))
+                               (encode(cut_data(cut, prepared=False, released=False, partCount=paths[-1]["partNumber"],
+                                                partRegistryIds={number: part["id"] for number, part in records.items()},
+                                                partPairs={})), cut_id))
                     self.refresh_cut_statistics(db, {**cut, "prepared": False}, "design", record)
                 self.clear_operator_workspaces(db, order_id)
             data = {**order_metadata(payload, old), "modelId": model_id, "modelName": model_name, "quantity": amount}
@@ -1450,6 +2271,7 @@ class ProductionStore:
                 db.execute("INSERT INTO orders VALUES (?, 1, 0, ?)", (order_id, encode(data)))
             else:
                 db.execute("UPDATE orders SET revision=revision+1, data=? WHERE id=?", (encode(data), order_id))
+            self.put_order_product_drawing(db, order_id, payload)
             return self.order_with_cuts(db, self.order_header(db, order_id))
 
     def update_order_metadata(self, payload):
@@ -1458,7 +2280,8 @@ class ProductionStore:
             order = self.order_header(db, order_id)
             check_revision(payload.get("revision"), order["revision"])
             data = order_metadata(payload, order)
-            if data != {field: order[field] for field in data}:
+            drawing_changed = self.put_order_product_drawing(db, order_id, payload)
+            if drawing_changed or data != {field: order[field] for field in data}:
                 raw = db.execute("SELECT data FROM orders WHERE id=?", (order_id,)).fetchone()["data"]
                 db.execute("UPDATE orders SET revision=revision+1, data=? WHERE id=?",
                            (encode({**json.loads(raw), **data}), order_id))
@@ -1512,8 +2335,12 @@ class ProductionStore:
                         db.execute("UPDATE cuts SET revision=revision+1, data=? WHERE id=?",
                                    (encode(cut_data(old, name=data["name"])), cut_id))
                 else:
-                    paths = self.expand_parts(db, members, order["quantity"])
-                    data.update(prepared=False, released=False, partCount=paths[-1]["partNumber"])
+                    records = {}
+                    paths = self.expand_parts(db, members, order["quantity"], active_only=True, part_records=records)
+                    if not paths:
+                        raise ValueError("В составе раскроя нет доступных деталей.")
+                    data.update(prepared=False, released=False, partCount=paths[-1]["partNumber"],
+                                partRegistryIds={number: part["id"] for number, part in records.items()})
                     workspace = None
                     if old is None:
                         cut_id = uid()
@@ -1660,7 +2487,10 @@ class ProductionStore:
             record = self.find_workspace(db, cut["id"], mode) or {"revision": 0, "cutRevision": base["cutRevision"],
                                                                   "workspace": base["workspace"]}
         record = self.restore_workspace_part_labels(db, cut, order, record)
-        return {**record, "order": {field: order[field] for field in ("id", "number", "designation", "modelName")}}
+        fields = ("id", "number", "designation", "modelName", "productDrawing", "placedAt")
+        pairs = self.cut_part_pairs(db, cut, order)
+        return {**record, "order": {field: order[field] for field in fields if field in order},
+                **({"partPairs": pairs} if pairs else {})}
 
     def workspace(self, cut_id, mode):
         with self.connect() as db:
@@ -1714,7 +2544,7 @@ class ProductionStore:
                 self.refresh_cut_statistics(db, {**cut, "widthMm": width, "prepared": prepared}, mode, record, verified)
             return {**record, "widthMm": width}
 
-    def verify_cut(self, db, cut, verify_layout):
+    def verify_cut(self, db, cut, verify_layout, pairing):
         record = self.find_workspace(db, cut["id"], "design")
         draft = record["workspace"]
         width = cut["widthMm"]
@@ -1725,7 +2555,8 @@ class ProductionStore:
                 verified = verify_layout(draft, width)
         except (ValueError, PlotterError) as error:
             raise ValueError(f'{cut["name"]}: {error}') from error
-        data = cut_data(cut, prepared=width is not None, released=True)
+        ids, pairs = pairing
+        data = cut_data(cut, prepared=width is not None, released=True, partRegistryIds=ids, partPairs=pairs)
         db.execute("UPDATE cuts SET data=? WHERE id=?", (encode(data), cut["id"]))
         self.refresh_cut_statistics(db, {**cut, **data}, "design", record, verified)
 
@@ -1738,8 +2569,9 @@ class ProductionStore:
             cuts = self.cuts(db, order["id"])
             if not cuts:
                 raise ValueError("Добавьте хотя бы один пункт раскроя.")
+            pairing = self.live_order_part_pairs(db, order, cuts)
             for cut in cuts:
-                self.verify_cut(db, cut, verify_layout)
+                self.verify_cut(db, cut, verify_layout, pairing[cut["id"]])
             db.execute("UPDATE orders SET published=1, revision=revision+1 WHERE id=?", (order["id"],))
             return self.order_with_cuts(db, self.order_header(db, order["id"]))
 
@@ -1752,7 +2584,8 @@ class ProductionStore:
                 raise ValueError("Эта раскладка относится к другому наряду.")
             if not order["published"] or cut["released"] or cut["status"] != "pending":
                 raise WorkspaceConflict("Этот пункт не ожидает отправки оператору.")
-            self.verify_cut(db, cut, verify_layout)
+            pairing = self.live_order_part_pairs(db, order, self.cuts(db, order["id"]))
+            self.verify_cut(db, cut, verify_layout, pairing[cut["id"]])
             db.execute("UPDATE orders SET revision=revision+1 WHERE id=?", (order["id"],))
             return self.order_with_cuts(db, self.order_header(db, order["id"]))
 

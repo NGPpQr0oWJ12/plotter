@@ -27,7 +27,7 @@ function runLayoutTest(body) {
     let selection = new Set();
     let pathBoxes, drawingParts, drawingPartsReady, partDiscovery;
     let fabricNapReversed = false, fabricNapPair = null, napPreviewOriginal = null, napChangePending = false;
-    let workspaceChanges = 0, preview = false, cutPlan = {}, pendingCanvasPlan = {}, measurementCloseHistory = null;
+    let workspaceChanges = 0, preview = false, kit = false, cutPlan = {}, pendingCanvasPlan = {}, measurementCloseHistory = null;
     const drawingUndo = [], drawingRedo = [];
     const source = { filename: "fixture.dxf", warnings: [] };
     let nestingSettings = null, routeApplied = true;
@@ -36,6 +36,7 @@ function runLayoutTest(body) {
     const live = { stopAvailable: false }, simulation = { active: false }, contourDialog = { open: false };
     const svg = { focus() {} };
     const layoutReadOnly = () => preview, layoutPreparation = () => preview, layoutVisible = () => true;
+    const kitLayout = () => kit;
     const drawingLocked = () => false, busy = () => false, placementPreviewActive = () => false;
     const fixedDesignWidth = () => false, workspaceViewStorageKey = () => null, workspaceViewSnapshot = () => ({});
     const renderPartLegend = () => {}, renderControls = () => {}, cancelCanvasGesture = () => {};
@@ -105,4 +106,18 @@ test("legacy layouts wait for grouping and preview keeps the original saved geom
   flipFabricNap();
   assert.equal(placed, saved);
   assert.equal(workspaceChanges, 0);
+`));
+
+test("legacy kit metadata normalization does not dirty an unchanged layout", () => runLayoutTest(`
+  kit = true;
+  placed = original.map(({ notch, ...path }) => notch ? { ...path, notch } : path);
+  updateDrawing({ edited: false });
+  await identifyDrawingParts();
+  assert.equal(placed[0].notch, false);
+  assert.equal(placed[2].notch, true);
+  assert.equal(workspaceChanges, 0);
+  placed = placed.map(({ partNumber, ...path }) => path);
+  updateDrawing({ edited: false });
+  await identifyDrawingParts();
+  assert.equal(workspaceChanges, 1);
 `));

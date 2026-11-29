@@ -26,26 +26,43 @@ MAX_IMAGE_PIXELS = 8_000_000
 PNG_DATA_URL = "data:image/png;base64,"
 FIELDS_BY_KIND = {
     "part": ("order", "number", "name", "dimensions", "fabric", "date", "comment", "nap", "contour",
-             "image", "text", "product", "material"),
+             "image", "text", "product", "material", "pairedParts"),
     "master": ("order", "product", "material", "count", "date", "text", "image"),
 }
 # Historical print jobs keep their original template and may reference retired fields.
 FIELDS = frozenset((*FIELDS_BY_KIND["part"], *FIELDS_BY_KIND["master"], "ticket",
                     "patternNumber", "side", "seam", "developer"))
+MIN_PAIRED_PARTS_FONT_MM = 2.5
+
+
+def _legacy_part_template():
+    return {"widthMm": 58, "heightMm": 40, "elements": [
+        {"id": "number", "field": "number", "x": 2, "y": 1.5, "w": 19, "h": 6, "fontMm": 4.5},
+        {"id": "dimensions", "field": "dimensions", "x": 22, "y": 1.5, "w": 34, "h": 6, "fontMm": 3.5},
+        {"id": "name", "field": "name", "x": 2, "y": 8, "w": 54, "h": 6, "fontMm": 3.5},
+        {"id": "contour", "field": "contour", "x": 2, "y": 15, "w": 27, "h": 23},
+        {"id": "order-label", "field": "text", "x": 31, "y": 15, "w": 25, "h": 4, "fontMm": 2.8, "text": "Заказ №"},
+        {"id": "order", "field": "order", "x": 31, "y": 19, "w": 25, "h": 6, "fontMm": 3.7},
+        {"id": "nap", "field": "nap", "x": 31, "y": 26, "w": 10, "h": 8},
+        {"id": "fabric", "field": "fabric", "x": 42, "y": 26, "w": 14, "h": 11, "fontMm": 2.6},
+    ]}
 
 
 def defaults():
+    part = _legacy_part_template()
+    adjustments = {
+        "name": {"y": 7.5, "h": 5},
+        "contour": {"y": 13, "h": 15.5},
+        "order-label": {"y": 13},
+        "order": {"y": 17, "h": 5.5},
+        "nap": {"y": 22.5, "h": 6},
+        "fabric": {"y": 22.5, "h": 6},
+    }
+    part["elements"] = [{**item, **adjustments.get(item["id"], {})} for item in part["elements"]]
+    part["elements"].append({"id": "pairedParts", "field": "pairedParts", "x": 2, "y": 29, "w": 54, "h": 9.5,
+                             "fontMm": MIN_PAIRED_PARTS_FONT_MM})
     return {
-        "part": {"widthMm": 58, "heightMm": 40, "elements": [
-            {"id": "number", "field": "number", "x": 2, "y": 1.5, "w": 19, "h": 6, "fontMm": 4.5},
-            {"id": "dimensions", "field": "dimensions", "x": 22, "y": 1.5, "w": 34, "h": 6, "fontMm": 3.5},
-            {"id": "name", "field": "name", "x": 2, "y": 8, "w": 54, "h": 6, "fontMm": 3.5},
-            {"id": "contour", "field": "contour", "x": 2, "y": 15, "w": 27, "h": 23},
-            {"id": "order-label", "field": "text", "x": 31, "y": 15, "w": 25, "h": 4, "fontMm": 2.8, "text": "Заказ №"},
-            {"id": "order", "field": "order", "x": 31, "y": 19, "w": 25, "h": 6, "fontMm": 3.7},
-            {"id": "nap", "field": "nap", "x": 31, "y": 26, "w": 10, "h": 8},
-            {"id": "fabric", "field": "fabric", "x": 42, "y": 26, "w": 14, "h": 11, "fontMm": 2.6},
-        ]},
+        "part": part,
         "master": {"widthMm": 58, "heightMm": 40, "elements": [
             {"id": "title", "field": "text", "x": 2, "y": 2, "w": 17, "h": 6, "fontMm": 3.5, "text": "Комплект"},
             {"id": "date", "field": "date", "x": 22, "y": 2, "w": 34, "h": 6, "fontMm": 3.5},
@@ -125,6 +142,8 @@ def validate_template(kind, template):
 
 def editable_template(kind, template):
     template = validate_template(kind, template)
+    if kind == "part" and template == _legacy_part_template():
+        return defaults()["part"]
     allowed = FIELDS_BY_KIND[kind]
     return {**template, "elements": [item for item in template["elements"] if item["field"] in allowed]}
 
@@ -166,6 +185,7 @@ def label_context(record, registry_parts=None):
     workspace = record.get("workspace") or {}
     order = record.get("order") or {}
     registry_parts = registry_parts or {}
+    part_pairs = record.get("partPairs") or {}
     excluded = set(workspace.get("excluded", ()))
     paths = [path for index, path in enumerate(workspace.get("paths", ())) if index not in excluded]
     groups = defaultdict(list)
@@ -196,6 +216,7 @@ def label_context(record, registry_parts=None):
                   "comment": legend.get("comments") or "", "nap": {"kind": direction, "angle": angle}
                   if direction in ("nap", "grain") else {"kind": "nap", "angle": fabric_angle},
                   "contour": [{"points": path["points"], "closed": bool(path.get("closed"))} for path in contours]}
+        fields["pairedParts"] = part_pairs.get(number, part_pairs.get(key, []))
         if _path_field(contours, "productName"):
             fields["product"] = _path_field(contours, "productName")
         parts[key], patterns[key] = fields, pattern
@@ -281,9 +302,8 @@ def _fit_prefix(value, font, width):
     return low
 
 
-def _draw_text(layer, value, font):
+def _text_lines(value, font, width, height):
     text = str(value).replace("\r\n", "\n").replace("\r", "\n").expandtabs(2)
-    width, height = layer.size
     ascender, descender = font.getmetrics()
     line_height = max(1, ascender + descender)
     lines, overflow = [], False
@@ -310,17 +330,61 @@ def _draw_text(layer, value, font):
                 break
         if overflow:
             break
+    return lines, overflow
+
+
+def _draw_text(layer, value, font):
+    width, height = layer.size
+    lines, overflow = _text_lines(value, font, width, height)
     if overflow and lines:
         suffix = "..."
         if font.getlength(suffix) <= width:
             cutoff = _fit_prefix(lines[-1], font, width - font.getlength(suffix))
             lines[-1] = lines[-1][:cutoff].rstrip() + suffix
     draw = ImageDraw.Draw(layer)
+    line_height = max(1, sum(font.getmetrics()))
     for index, line in enumerate(lines):
         if line:
             left = font.getbbox(line, anchor="lt")[0]
             draw.text((max(0, -left), index * line_height), line, font=font, fill="black", anchor="lt")
     return overflow
+
+
+def _paired_parts_text(pairs, font, width, height):
+    def fits(value):
+        return not _text_lines(value, font, width, height)[1]
+
+    def entry(pair):
+        locations = []
+        for target in pair.get("locations", ()):
+            number, fabric = target.get("number"), target.get("fabric")
+            locations.append(" ".join(filter(None, (f"№{number}" if number else "", fabric))))
+        places = ", ".join(filter(None, locations)) or "вне наряда"
+        return f"{pair['name']} · {places}"
+
+    prefix = "Сшить с: "
+    entries = [entry(pair) for pair in pairs]
+    value = prefix + "\n".join(entries)
+    if fits(value):
+        return value, True
+
+    remaining = len(entries)
+    more = f"Ещё {remaining} — см. карту"
+    if not fits(more):
+        return "", False
+    if not fits("\n" + more):
+        return more, True
+    visible = []
+    for item in entries:
+        current = item if visible else prefix + item
+        next_more = f"Ещё {remaining - 1} — см. карту"
+        if fits("\n".join([*visible, current, next_more])):
+            visible.append(current)
+            remaining -= 1
+            more = next_more
+            if not fits("\n".join([*visible, "", more])):
+                break
+    return "\n".join([*visible, more]), True
 
 
 def _draw_contour(layer, value):
@@ -403,6 +467,8 @@ def render_label(template, fields):
     template = validate_template("part", template)
     label = Image.new("RGBA", (_pixels(template["widthMm"]), _pixels(template["heightMm"])), "white")
     warnings, fonts = [], {}
+    if fields.get("pairedParts") and not any(item["field"] == "pairedParts" for item in template["elements"]):
+        warnings.append("Добавьте в шаблон поле «Сшить с».")
     for element in template["elements"]:
         field = element["field"]
         left, top = _pixels(element["x"]), _pixels(element["y"])
@@ -419,16 +485,25 @@ def render_label(template, fields):
         else:
             if field == "text":
                 value = element.get("text", "")
+            if field == "pairedParts" and not value:
+                continue
             if value is not None and value != "":
-                size = max(1, _pixels(element.get("fontMm", 3)))
+                minimum = MIN_PAIRED_PARTS_FONT_MM if field == "pairedParts" else 0
+                size = max(1, _pixels(max(minimum, element.get("fontMm", 3))))
                 if size not in fonts:
                     fonts[size] = ImageFont.truetype(str(FONT_PATH), size)
                 font = fonts[size]
+                if field == "pairedParts":
+                    value, fits = _paired_parts_text(value, font, layer.width, layer.height)
+                    if not fits:
+                        warnings.append("Увеличьте поле «Сшить с», чтобы поместилась ссылка на карту.")
+                        continue
                 if field == "date" and fields.get("_labelKind") == "master":
                     left, font = _master_date_layout(template["elements"], str(value), font, (left, top, right, bottom))
                     if right - left > layer.width:
                         layer = Image.new("RGBA", (right - left, layer.height))
-                fits = not _draw_text(layer, value, font)
+                if value:
+                    fits = not _draw_text(layer, value, font)
         if not fits:
             warnings.append(f"Содержимое не помещается в поле «{element['id']}».")
         label.alpha_composite(layer, (left, top))

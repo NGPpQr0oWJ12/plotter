@@ -1,4 +1,5 @@
 import { mountCadShortcuts } from "/designer-shortcuts.js";
+import { mountCadDeveloperPicker } from "/cad-developers.js";
 import { confirmAction } from "/confirm-action.js";
 
 const EPSILON = 1e-8;
@@ -20,12 +21,19 @@ const MAX_CAD_POINTS = 250_000;
 const MAX_ARRAY_COPIES = 1000;
 let cadClipboard = null;
 const CAD_SELECTED_COLOR = "#1688de";
+const CAD_SAVED_PART_COLOR = "#22613f";
+const CAD_PAIR_COLORS = ["#155ca0", "#843894", "#a14d16", "#08736e", "#ad365c", "#545ac0"];
+const CAD_PAIR_COLOR = "#7842a6";
 const CAD_TRANSFORM_COLOR = "#6941b5";
 const CAD_SNAP_COLOR = "#0869a7";
 const CAD_NOTCH_COLOR = "#e45a08";
 const CAD_REFERENCE_COLOR = "#777";
 const CAD_REFERENCE_DASH = [6, 4];
-const CANVAS_FILTERS = { all: "Всё", guides: "Направляющие", cut: "Линии реза", notches: "Насечки" };
+const CANVAS_LAYERS = { guides: "Направляющие", cut: "Линии реза", notches: "Насечки", text: "Текст" };
+const GEOMETRY_LAYERS = ["guides", "cut", "notches"];
+const MAX_ANNOTATIONS = 2000;
+export const PART_COMMENT_LIMIT = 4002;
+const PART_STAMP = { width: 740, gap: 40, frameInset: 40 };
 const REPAIR_DIAGNOSTICS = {
   branch: ["Развилка", "Снимите выделение с лишней ветви через Shift + щелчок и повторите восстановление."],
   gap: ["Разрыв контура", "Проверьте отмеченные концы и исправьте контур вручную."],
@@ -808,7 +816,11 @@ const CAD_ICONS = {
   fit: '<use href="#i-fit"/>',
   measure: '<use href="#i-ruler"/>',
   "measure-radius": '<circle cx="12" cy="12" r="8"/><path d="m12 12 5.66-5.66m-4.42.65 4.42-.65-.65 4.42"/><circle cx="12" cy="12" r="1"/>',
+  "annotation-text": '<path d="M5 7V5h14v2M12 5v14m-3 0h6"/>',
+  "annotation-leader": '<path d="m4 19 8-9h8M4 19l1-5m-1 5 5-1m4-12V4h6v2m-3-2v4"/>',
+  "pair-parts": '<path d="M4 16c2-8 8-11 16-7M4 16l.5-4M4 16l4 1M20 9l-4 1m4-1-1-4"/>',
   tools: '<use href="#i-sliders"/>',
+  "saved-parts": '<rect x="3" y="5" width="18" height="14" rx="2"/><path d="M14 5v14m3-10h1m-1 4h1"/>',
   repair: '<path d="m3 9 3-3 3 3m-3-3v6a5 5 0 0 0 5 5h2m8-2-3 3-3-3m3 3v-6a5 5 0 0 0-5-5h-2"/>',
   reference: '<path d="M4 5h6m4 0h6M20 9v6m0 4h-6m-4 0H4m0-4V9"/>',
   shortcuts: '<path d="m9 3-.5 2.2-2 .9-2-.8-1.5 2.6 1.6 1.5v2.3L3 13.2l1.5 2.6 2-.8 2 .9L9 18h3l.5-2.1 2-.9 2 .8 1.5-2.6-1.6-1.5V9.4L18 7.9l-1.5-2.6-2 .8-2-.9L12 3Z" transform="translate(1 1)"/><circle cx="11.5" cy="11.5" r="2.5"/>',
@@ -827,18 +839,21 @@ function toolButtons(tools) {
   return Object.entries(tools).map(([key, { label }]) => iconButton(key, label, "tool")).join("");
 }
 
-let cadToolsPanelSequence = 0;
+let cadEditorSequence = 0;
 
 const markup = `
   <div class="cad-header">
     <div class="cad-document">
       <button type="button" class="button" data-action="back">${cadIcon("back")}К реестру</button>
       <label class="cad-name"><span class="visually-hidden">Название чертежа</span><input data-field="name" maxlength="120"></label>
+      <div class="cad-main-developer" data-view="drawing-developer" hidden>
+        <label data-view="drawing-developer-label">Разработчик</label>
+        <input type="text" data-field="drawing-developer" maxlength="255" autocomplete="off">
+      </div>
     </div>
     <div class="cad-actions" role="group" aria-label="Чертёж">
       <button type="button" class="button" data-action="import">Импорт DXF / DWG</button>
       <input type="file" data-field="file" accept=".dxf,.dwg" hidden>
-      <button type="button" class="button" data-action="part-legend" aria-expanded="false" hidden>Легенда</button>
       <button type="button" class="button" data-action="save">Сохранить чертёж</button>
       <button type="button" class="button primary" data-action="part">Сохранить деталь</button>
     </div>
@@ -876,11 +891,25 @@ const markup = `
         ${iconButton("fit", "Вписать", "action", "Показать чертёж целиком")}
         ${iconButton("measure", "Измерить расстояние", "tool")}
         ${iconButton("measure-radius", "Измерить радиус", "tool")}
+        ${iconButton("annotation-text", "Надпись", "tool", "Добавить текстовую надпись")}
+        ${iconButton("annotation-leader", "Выноска", "tool", "Добавить выноску со стрелкой")}
+        ${iconButton("pair-parts", "Связать детали", "tool")}
       </div>
     </div>
     <div class="cad-view">
       <canvas tabindex="0" aria-label="Графическое поле чертежа"></canvas>
       <div class="cad-context-menu" data-view="context-menu" role="menu" aria-label="Команды чертежа" hidden></div>
+      <section class="cad-pair-tools" data-view="pair-tools" aria-label="Связать детали" hidden>
+        <p data-view="pair-status" role="status"></p>
+        <p class="cad-pair-target" data-view="pair-target" hidden></p>
+        <div class="cad-pair-candidates" data-view="pair-candidates" hidden></div>
+        <details data-view="pair-links" hidden>
+          <summary></summary>
+          <ul></ul>
+        </details>
+        <button type="button" class="button cad-remove-pair" data-action="remove-pair" hidden>Удалить связь</button>
+        <button type="button" class="button" data-action="stop-pairing">Выйти из инструмента</button>
+      </section>
       <div class="cad-canvas-toolbar">
         <div class="cad-group-status" data-view="group-status" hidden>
           <span data-view="group-label"></span>
@@ -888,8 +917,8 @@ const markup = `
         </div>
         <div class="cad-canvas-panel">
           <div class="cad-canvas-filters" role="group" aria-label="Отображение чертежа">
-            ${Object.entries(CANVAS_FILTERS).map(([key, label]) =>
-              `<button type="button" data-canvas-filter="${key}" aria-pressed="${key === "all"}">${label}</button>`).join("")}
+            ${Object.entries(CANVAS_LAYERS).map(([key, label]) =>
+              `<button type="button" data-canvas-filter="${key}" aria-pressed="true">${label}</button>`).join("")}
           </div>
           <div class="cad-grid-status" data-view="scale"></div>
         </div>
@@ -924,14 +953,33 @@ const markup = `
         <button class="button primary" type="button" data-action="apply">Применить</button>
         <button class="button" type="button" data-action="cancel-preview">Отмена</button>
       </div>
+      <div class="cad-annotation-editor" data-view="annotation-editor" role="group" hidden>
+        <h2 data-view="annotation-title"></h2>
+        <form data-form="annotation">
+          <label>Текст<textarea data-field="annotation" maxlength="2000" rows="3" required></textarea></label>
+          <div class="cad-annotation-actions">
+            <button type="button" class="button" data-action="cancel-annotation">Отмена</button>
+            <button type="submit" class="button primary">Применить</button>
+          </div>
+        </form>
+      </div>
+      <div class="cad-stamp-viewport" data-view="part-stamp-viewport" hidden>
+        <div class="cad-part-sheet" data-view="part-sheet" style="--cad-frame-inset:${PART_STAMP.frameInset}px">
+          <aside class="cad-part-stamp" data-view="part-stamp" aria-label="Основная надпись детали"
+            style="width:${PART_STAMP.width}px">
+            <label class="cad-stamp-cell cad-stamp-wide">Комментарий<textarea data-field="part-comments" maxlength="${PART_COMMENT_LIMIT}" rows="2"></textarea></label>
+            <label class="cad-stamp-cell cad-stamp-wide cad-stamp-private">Личный комментарий конструктора<textarea data-field="part-designer-comments" maxlength="2000" rows="2"></textarea></label>
+            <div class="cad-stamp-cell cad-stamp-wide">Наименование детали<div class="cad-stamp-name" data-view="part-name"></div></div>
+            <div class="cad-stamp-cell cad-stamp-wide" data-view="part-pairs" hidden>Парные детали<div class="cad-stamp-pairs" data-view="part-pairs-names"></div></div>
+            <div class="cad-stamp-cell cad-stamp-developer">
+              <label data-view="part-developer-label">Разработчик</label>
+              <input type="text" data-field="part-developer" maxlength="255" autocomplete="off">
+            </div>
+            <div class="cad-stamp-cell">Дата<output data-view="part-date" aria-label="Дата составления"></output></div>
+          </aside>
+        </div>
+      </div>
     </div>
-    <aside class="cad-part-legend" data-view="part-legend" aria-label="Легенда детали" hidden>
-      <h2>Легенда детали</h2>
-      <label>Разработчик<input data-field="part-developer" maxlength="255" autocomplete="off"></label>
-      <div class="cad-part-legend-date"><span>Дата составления</span><output data-view="part-date" aria-label="Дата составления">—</output></div>
-      <label>Особые комментарии<textarea data-field="part-comments" maxlength="2000" rows="5"></textarea></label>
-      <button type="button" class="button" data-action="remove-part-legend">Убрать легенду</button>
-    </aside>
   </div>
   <div class="cad-footer">
       <div class="cad-command" data-view="context" hidden>
@@ -943,6 +991,11 @@ const markup = `
         <div class="cad-command-fields" data-view="measurements" hidden>
           <button class="button" type="button" data-action="remove-measurement">Убрать последнее</button>
           <button class="button" type="button" data-action="clear-measurements">Очистить измерения</button>
+        </div>
+        <div class="cad-command-fields" data-view="annotation-actions" role="group" aria-label="Выбранная надпись" hidden>
+          <button class="button" type="button" data-action="edit-annotation">Изменить текст</button>
+          <button class="button" type="button" data-action="move-annotation">Переместить</button>
+          <button class="button" type="button" data-action="delete-annotation">Удалить надпись</button>
         </div>
         <div class="cad-finish" data-view="erase" hidden>
           <button class="button primary" type="button" data-action="erase-selection">Удалить выбранное</button>
@@ -1089,7 +1142,8 @@ function followGrip(notch, previousEntity, nextEntity, previousPath, nextPath) {
 }
 
 export function mountCadEditor(container, { document: draft, onBack, onSaveDocument, onSavePart, request,
-  layoutPart = false, sketchupDesign = false }) {
+  layoutPart = false, sketchupDesign = false, savedParts, onOpenSavedPart, onEditSavedPart, onPairSavedParts,
+  developerDirectory }) {
   container.classList.add("cad-editor");
   container.innerHTML = markup;
   const root = container.ownerDocument;
@@ -1103,11 +1157,16 @@ export function mountCadEditor(container, { document: draft, onBack, onSaveDocum
   const filterButtons = container.querySelectorAll("[data-canvas-filter]");
   const optionForm = container.querySelector('[data-form="option"]');
   const parameterDialog = views.parameters;
+  const annotationEditor = views["annotation-editor"];
+  const annotationForm = annotationEditor.querySelector("form");
   const contextMenu = views["context-menu"];
-  views["parameter-title"].id = "cad-parameter-title";
+  const editorId = ++cadEditorSequence;
+  views["parameter-title"].id = `cad-parameter-title-${editorId}`;
   parameterDialog.setAttribute("aria-labelledby", views["parameter-title"].id);
+  views["annotation-title"].id = `cad-annotation-title-${editorId}`;
+  annotationEditor.setAttribute("aria-labelledby", views["annotation-title"].id);
   const toolsPanel = views["tools-panel"];
-  toolsPanel.id = `cad-tools-panel-${++cadToolsPanelSequence}`;
+  toolsPanel.id = `cad-tools-panel-${editorId}`;
   actions.tools.setAttribute("aria-controls", toolsPanel.id);
   const lifecycle = new AbortController();
   const listener = { signal: lifecycle.signal };
@@ -1124,16 +1183,30 @@ export function mountCadEditor(container, { document: draft, onBack, onSaveDocum
   const future = [];
   const geometryCache = new WeakMap();
   const existingPart = !layoutPart && draft?.kind === "part";
-  let savedLegend = existingPart ? draft.partLegend ?? null : null;
-  let partLegendEnabled = Boolean(savedLegend);
+  const mainDrawing = Array.isArray(savedParts) && !layoutPart && !existingPart;
+  const annotationEnabled = !layoutPart;
+  let savedLegend;
+  let savedDrawingDeveloper = draft?.developer ?? "";
+  let developerPicker;
+  let defaultDeveloperReady;
+  let followsDeveloperDefault = !(mainDrawing ? savedDrawingDeveloper : draft?.partLegend?.developer);
+  const partStampFields = { developer: "part-developer", comments: "part-comments",
+    designerComments: "part-designer-comments" };
+  const partStamp = views["part-stamp"];
+  const partSheet = views["part-sheet"];
+  const stampComments = [fields["part-comments"], fields["part-designer-comments"]];
+  const useStampSizingFallback = existingPart && !window.CSS.supports("field-sizing", "content");
+  let sheetEntities;
+  let sheet;
   const initial = { entities: draft?.entities || [], warnings: (draft?.warnings || []).filter(warning => warning !== LEGACY_DEFAULT_UNITS_WARNING),
+    ...(annotationEnabled ? { cadAnnotations: draft?.cadAnnotations ?? [] } : {}),
     ...(draft?.patterns ? { patterns: draft.patterns } : {}) };
   let current = initial;
   let byId = new Map(current.entities.map(entity => [entity.id, entity]));
   let activeGroup = [];
-  let canvasFilter = "all";
+  const canvasLayers = new Set(Object.keys(CANVAS_LAYERS));
   let saved = initial;
-  let savedName = draft?.name || "Новый чертёж";
+  let savedName = draft?.name || (mainDrawing ? "Главный чертёж" : "Новый чертёж");
   let selected = new Set();
   const selectedEdges = new Map();
   let gripLayout = null;
@@ -1174,6 +1247,13 @@ export function mountCadEditor(container, { document: draft, onBack, onSaveDocum
   let scaleIds = new Set();
   let measurements = [];
   let selectedMeasurement = null;
+  let selectedAnnotation = null;
+  let hoverAnnotation = null;
+  let annotationDraft = null;
+  let leaderDraft = null;
+  let leaderHover = null;
+  let movingAnnotation = null;
+  let printing = false;
   let measurementLabels = [];
   let cursor = null;
   let lastPointer = null;
@@ -1197,8 +1277,65 @@ export function mountCadEditor(container, { document: draft, onBack, onSaveDocum
   let width = 1;
   let height = 1;
   let pixelRatio = 1;
+  let savedPartItems = [];
+  let savedPartsById = new Map();
+  let savedPartEntityIds = new Set();
+  let savedPartSelection = new Set();
+  let focusedSavedPart = null;
+  let savedPartFrame = null;
+  let pairing = false;
+  let savingPairs = false;
+  let pairAnchor = null;
+  let pairArrows = null;
+  const pairArrowStyles = new Map();
+  let selectedPairArrow = null;
+  let pairHover = null;
+  let pairHitGeometry = null;
+  const savedPartsId = `cad-saved-parts-${editorId}`;
+
+  if (mainDrawing) {
+    container.querySelector(".cad-work").insertAdjacentHTML("beforeend", `
+      <aside class="cad-saved-parts" aria-label="Сохранённые детали">
+        <div class="cad-saved-parts-heading">
+          <h2 hidden>Сохранённые детали</h2>
+          <button type="button" class="button cad-saved-parts-toggle" aria-controls="${savedPartsId}" aria-expanded="false" aria-label="Показать сохранённые детали" title="Показать сохранённые детали">${cadIcon("saved-parts")}</button>
+        </div>
+        <div class="cad-saved-parts-content" id="${savedPartsId}" hidden>
+          <input class="cad-saved-parts-search" type="search" placeholder="Поиск деталей" aria-label="Поиск по сохранённым деталям">
+          <div class="cad-saved-parts-results">
+            <p class="cad-saved-parts-status" role="status" hidden></p>
+            <p class="cad-saved-parts-no-matches" role="status" hidden>Детали не найдены.</p>
+            <ul class="cad-saved-parts-list"></ul>
+            <p class="cad-saved-part-status" role="status" hidden></p>
+            <p class="cad-saved-part-pairs" hidden></p>
+            <button type="button" class="button cad-saved-part-open" hidden>Открыть контур детали</button>
+          </div>
+        </div>
+      </aside>`);
+    actions.save.textContent = "Сохранить главный чертёж";
+    fields.name.closest("label").querySelector("span").textContent = "Название главного чертежа";
+    actions.fit.title = "Показать главный чертёж целиком";
+  }
+  const savedPartsPanel = container.querySelector(".cad-saved-parts");
+  const savedPartsToggle = savedPartsPanel?.querySelector(".cad-saved-parts-toggle");
+  const savedPartsContent = savedPartsPanel?.querySelector(".cad-saved-parts-content");
+  const savedPartsSearch = savedPartsPanel?.querySelector(".cad-saved-parts-search");
+  const savedPartsResults = savedPartsPanel?.querySelector(".cad-saved-parts-results");
+  const savedPartsList = savedPartsPanel?.querySelector(".cad-saved-parts-list");
+  const savedPartsStatus = savedPartsPanel?.querySelector(".cad-saved-parts-status");
+  const savedPartsNoMatches = savedPartsPanel?.querySelector(".cad-saved-parts-no-matches");
+  const savedPartStatus = savedPartsPanel?.querySelector(".cad-saved-part-status");
+  const savedPartOpen = savedPartsPanel?.querySelector(".cad-saved-part-open");
+  const savedPartPairs = savedPartsPanel?.querySelector(".cad-saved-part-pairs");
+  const pairStart = buttons["pair-parts"];
+  const pairStatus = views["pair-status"];
+  const pairTargetLabel = views["pair-target"];
+  const pairCandidates = views["pair-candidates"];
+  const pairLinks = views["pair-links"];
 
   fields.name.value = savedName;
+  buttons["annotation-text"].hidden = buttons["annotation-leader"].hidden = !annotationEnabled;
+  pairStart.hidden = !onPairSavedParts;
   if (layoutPart) {
     fields.name.readOnly = true;
     actions.back.lastChild.textContent = "К раскладке";
@@ -1210,32 +1347,75 @@ export function mountCadEditor(container, { document: draft, onBack, onSaveDocum
     actions.save.classList.add("primary");
     actions.part.textContent = "Сохранить как новую деталь";
     actions.part.classList.remove("primary");
-    actions["part-legend"].hidden = false;
-    views["part-legend"].id = `cad-part-legend-${cadToolsPanelSequence}`;
-    actions["part-legend"].setAttribute("aria-controls", views["part-legend"].id);
-    readPartLegend(savedLegend);
-    showPartLegend(partLegendEnabled);
+    views["part-stamp-viewport"].hidden = false;
+    fields.name.addEventListener("input", updatePartStampName, listener);
+    if (useStampSizingFallback) {
+      for (const field of stampComments) field.addEventListener("input", sizeStampComments, listener);
+    }
+    readPartLegend(draft.partLegend);
+  }
+  if (mainDrawing) {
+    fields["drawing-developer"].value = savedDrawingDeveloper;
+    views["drawing-developer"].hidden = false;
+  }
+  if (existingPart || mainDrawing) {
+    const field = existingPart ? "part-developer" : "drawing-developer";
+    const developer = fields[field];
+    developer.id = `cad-developer-${editorId}`;
+    views[`${field}-label`].htmlFor = developer.id;
+    if (developerDirectory) {
+      developer.addEventListener("input", () => { followsDeveloperDefault = false; }, listener);
+      if (followsDeveloperDefault) {
+        const applyDefault = ({ defaultName }) => {
+          if (lifecycle.signal.aborted || !followsDeveloperDefault) return;
+          developer.value = defaultName;
+          if (existingPart) savedLegend.developer = defaultName;
+          else savedDrawingDeveloper = defaultName;
+        };
+        lifecycle.signal.addEventListener("abort", developerDirectory.subscribe(applyDefault), { once: true });
+        defaultDeveloperReady = developerDirectory.load().then(applyDefault, () => {});
+      }
+      developerPicker = mountCadDeveloperPicker(developer, { directory: developerDirectory, signal: lifecycle.signal });
+    }
+  }
+
+  function sizeStampComments() {
+    for (const field of stampComments) {
+      field.style.height = "auto";
+      field.style.height = `${field.scrollHeight}px`;
+    }
   }
 
   function readPartLegend(legend) {
-    fields["part-developer"].value = legend?.developer || "";
-    fields["part-comments"].value = legend?.comments || "";
-    views["part-date"].textContent = legend?.date || "—";
+    const comments = Array.from(new Set([legend?.comments, legend?.employeeComments].filter(Boolean))).join("\n\n");
+    const values = { ...legend, comments };
+    for (const [name, field] of Object.entries(partStampFields)) fields[field].value = values[name] ?? "";
+    if (useStampSizingFallback) sizeStampComments();
+    savedLegend = partLegend();
+    updatePartStampName();
+    views["part-date"].textContent = legend?.date || new Intl.DateTimeFormat("ru-RU", {
+      timeZone: "Europe/Moscow", month: "2-digit", year: "numeric",
+    }).format(new Date());
   }
 
-  function showPartLegend(visible) {
-    views["part-legend"].hidden = !visible;
-    actions["part-legend"].setAttribute("aria-expanded", String(visible));
+  function updatePartStampName() {
+    views["part-name"].textContent = fields.name.value.trim();
+  }
+
+  function setPartPairs(parts) {
+    if (!existingPart) return;
+    views["part-pairs-names"].textContent = parts.map(part => part.name).join(", ");
+    views["part-pairs"].hidden = !parts.length;
+    draw();
   }
 
   function partLegend() {
-    return partLegendEnabled ? { developer: fields["part-developer"].value.trim(), comments: fields["part-comments"].value } : null;
+    return Object.fromEntries(Object.entries(partStampFields).map(([name, field]) => [name,
+      name === "developer" ? fields[field].value.trim() : fields[field].value]));
   }
 
   function legendChanged() {
-    const value = partLegend();
-    return Boolean(value) !== Boolean(savedLegend) ||
-      Boolean(value && (value.developer !== savedLegend?.developer || value.comments !== savedLegend?.comments));
+    return existingPart && Object.entries(partLegend()).some(([name, value]) => value !== savedLegend[name]);
   }
 
   function geometry(entity) {
@@ -1352,22 +1532,32 @@ export function mountCadEditor(container, { document: draft, onBack, onSaveDocum
 
   function canvasShows(entity) {
     if (!entity) return false;
-    if (canvasFilter === "all") return true;
-    if (entity.notch) return canvasFilter === "notches";
-    const guide = entity.reference || entity.type === "point";
-    return canvasFilter === (guide ? "guides" : "cut");
+    return canvasLayers.has(entity.notch ? "notches" : entity.reference || entity.type === "point" ? "guides" : "cut");
   }
 
-  function selectCanvasFilter(next) {
-    if (next === canvasFilter || running || gesture || offsetPreview || notchPreview) return;
-    canvasFilter = next;
+  function showMeasurements() {
+    return GEOMETRY_LAYERS.every(layer => canvasLayers.has(layer));
+  }
+
+  function toggleCanvasLayer(layer) {
+    if (running || gesture || offsetPreview || notchPreview) return;
+    if (!canvasLayers.delete(layer)) canvasLayers.add(layer);
     closeContextMenu();
+    if (layer === "text") {
+      if (!canvasLayers.has("text")) {
+        selectedAnnotation = null;
+        if (tool.startsWith("annotation-")) { choose("select"); return; }
+      }
+      update();
+      return;
+    }
     selected = new Set([...selected].filter(id => canvasShows(byId.get(id))));
     for (const id of selectedEdges.keys()) {
       if (!canvasShows(byId.get(id))) selectedEdges.delete(id);
     }
     selectedMeasurement = null;
     cursor = hover = trackingSource = shiftGuide = null;
+    clearPairHover();
     clearSnapGuides();
     clearRepairDiagnostics();
     if (OBJECT_TRANSFORMS.has(tool) || tool === "notch-edit" && notchTarget) choose("select");
@@ -1452,7 +1642,7 @@ export function mountCadEditor(container, { document: draft, onBack, onSaveDocum
   }
 
   function groupMembers(group) {
-    return current.entities.filter(entity => canvasShows(entity) && (!entity.parentId || canvasFilter === "notches")
+    return current.entities.filter(entity => canvasShows(entity) && (!entity.parentId || !canvasShows(byId.get(entity.parentId)))
       && inActiveGroup(entity) && groupAt(entity) === group);
   }
 
@@ -1511,6 +1701,8 @@ export function mountCadEditor(container, { document: draft, onBack, onSaveDocum
     clearRepairDiagnostics();
     current = state;
     byId = new Map(current.entities.map(entity => [entity.id, entity]));
+    if (focusedSavedPart) updateSavedPartDetails(savedPartEntities());
+    else if (savedPartSelection.size) updateSavedPartRows();
     while (activeGroup.length && !current.entities.some(inActiveGroup)) activeGroup = activeGroup.slice(0, -1);
   }
 
@@ -1793,6 +1985,8 @@ export function mountCadEditor(container, { document: draft, onBack, onSaveDocum
     if (tool === "scale") return "Масштаб · Потяните ручку рамки или щёлкните по ней для точного размера.";
     if (tool === "erase") return "Ластик · Щёлкните по участку или проведите по нему курсором.";
     if (tool === "measure-radius") return "Измерить радиус · Щёлкните по дуге или окружности.";
+    if (tool === "annotation-text" || tool === "annotation-move") return "Укажите положение текста.";
+    if (tool === "annotation-leader") return leaderDraft ? "Укажите положение полки с текстом." : "Укажите точку на контуре.";
     if (tool === "notch-edit") return placingNotch ? "Надсечка · Укажите новую точку на контуре." : "Надсечка · Выберите надсечку.";
     const definition = DRAW[tool] || EDIT[tool] || (tool === "measure"
       ? { label: "Измерить", points: ["Начало измерения", "Конец измерения"] } : null);
@@ -1807,7 +2001,7 @@ export function mountCadEditor(container, { document: draft, onBack, onSaveDocum
     return [definition.label, drawingMode, copyHint, step, exact].filter(Boolean).join(" · ");
   }
 
-  function update() {
+  function update({ selectionFromCanvas = false } = {}) {
     actions["linked-pattern"].hidden = !sketchupDesign || !model3d ||
       !(model3d.state?.panels?.length || Object.keys(model3d.state?.cadLinks || {}).length);
     actions["linked-pattern"].textContent = linkConflicts.size || linkIssues.size ? "Лекало 3D · проверить" : "Лекало 3D";
@@ -1818,18 +2012,19 @@ export function mountCadEditor(container, { document: draft, onBack, onSaveDocum
     const settings = count > 0;
     const transformSelection = settings || selectedEdges.size > 0;
     const first = items[0];
-    const active = Boolean(gesture?.type === "grip" || gesture?.type === "scale" || offsetPreview || notchPreview);
+    const active = Boolean(savingPairs || gesture?.type === "grip" || gesture?.type === "scale" || offsetPreview || notchPreview);
     for (const button of filterButtons) {
-      button.setAttribute("aria-pressed", String(button.dataset.canvasFilter === canvasFilter));
+      button.setAttribute("aria-pressed", String(canvasLayers.has(button.dataset.canvasFilter)));
       button.disabled = running || active;
     }
     actions["fix-repair-location"].disabled = running || active || repairLocations[repairLocationIndex]?.fixable !== true;
     actions["fix-all-repair-locations"].disabled = running || active || repairBulkChecked || !repairSourceIds.length;
     for (const [key, button] of Object.entries(buttons)) {
-      button.setAttribute("aria-pressed", String(key === tool));
+      button.setAttribute("aria-pressed", String(key === "pair-parts" ? pairing : !pairing && key === tool));
       button.toggleAttribute("data-drawing-reference", key === tool && drawingReference);
       button.disabled = running || active || (key in EDIT && !key.startsWith("notch") && !(OBJECT_TRANSFORMS.has(key) ? transformSelection : settings))
-        || (key === "scale" && !selectedEdges.size && !items.some(entity => entity.type !== "point"));
+        || (key === "scale" && !selectedEdges.size && !items.some(entity => entity.type !== "point"))
+        || (key === "pair-parts" && (savingPairs || !savedPartItems.length));
     }
     actions["erase-selection"].disabled = running || active || !settings;
     const canGroup = canCreateGroup(groupable);
@@ -1860,12 +2055,14 @@ export function mountCadEditor(container, { document: draft, onBack, onSaveDocum
     actions.undo.disabled = running || active || !previous.length;
     actions.redo.disabled = running || active || !future.length;
     actions.import.disabled = running || active;
-    actions.save.disabled = running || active;
-    actions.part.disabled = running || active || !outlines.some(entity => !entity.reference);
-    actions["part-legend"].disabled = actions["remove-part-legend"].disabled = running;
-    fields["part-developer"].readOnly = fields["part-comments"].readOnly = running;
+    actions.save.disabled = running || active || Boolean(annotationDraft);
+    actions.part.disabled = running || active || Boolean(annotationDraft) || !outlines.some(entity => !entity.reference);
+    if (existingPart) for (const field of Object.values(partStampFields)) fields[field].readOnly = running;
+    if (mainDrawing) fields["drawing-developer"].readOnly = running;
     views["notch-preview"].hidden = !notchPreview;
     views.measurements.hidden = !["measure", "measure-radius"].includes(tool) || !measurements.length;
+    views["annotation-actions"].hidden = !selectedAnnotation || tool !== "select" || Boolean(annotationDraft);
+    for (const action of ["edit-annotation", "move-annotation", "delete-annotation"]) actions[action].disabled = running || active;
     views.erase.hidden = tool !== "erase" || !settings;
     canvas.dataset.tool = tool;
     const finishable = tool === "spline" || tool === "polyline";
@@ -1887,9 +2084,12 @@ export function mountCadEditor(container, { document: draft, onBack, onSaveDocum
     const edgeCount = Array.from(selectedEdges.values()).reduce((total, edges) => total + edges.size, 0);
     const selection = [...new Map([...items, ...current.entities.filter(entity => selectedEdges.has(entity.id))]
       .map(entity => [entity.id, entity])).values()];
+    updateSavedPartSelection(selection, selectionFromCanvas);
     const needsReview = selection.filter(entity => entity.importDamaged).length;
     const onlyGroup = count === 1 && !edgeCount && units.groups.size;
-    if (selectedMeasurement) {
+    if (selectedAnnotation) {
+      views.selection.textContent = selectedAnnotation.kind === "text" ? "Надпись" : "Выноска";
+    } else if (selectedMeasurement) {
       views.selection.textContent = `Измерение · ${measurementText(selectedMeasurement)}`;
     } else if (count + edgeCount === 1) {
       const [entity] = selection;
@@ -1907,7 +2107,7 @@ export function mountCadEditor(container, { document: draft, onBack, onSaveDocum
         needsReview ? `Требуют проверки после импорта: ${needsReview}` : "",
       ].filter(Boolean).join(" · ");
     }
-    views["selection-summary"].hidden = Boolean(onlyGroup || !count && !edgeCount && !selectedMeasurement || tool !== "select");
+    views["selection-summary"].hidden = Boolean(onlyGroup || !count && !edgeCount && !selectedMeasurement && !selectedAnnotation || tool !== "select");
     actions["repair-part"].hidden = tool !== "select" || units.groups.size > 0 || !selection.length
       || !selection.every(entity => !entity.notch && entity.type !== "point");
     actions["repair-part"].disabled = running || active;
@@ -1937,7 +2137,7 @@ export function mountCadEditor(container, { document: draft, onBack, onSaveDocum
   }
 
   function commit(entities, { warnings = current.warnings, ids = selected, amend = false, nextMeasurements = measurements,
-    patterns = current.patterns } = {}) {
+    patterns = current.patterns, nextAnnotations = current.cadAnnotations } = {}) {
     if (!amend) rememberEdit();
     copyArray = null;
     arrayInput = "";
@@ -1945,7 +2145,8 @@ export function mountCadEditor(container, { document: draft, onBack, onSaveDocum
     measurements = nextMeasurements;
     selectedMeasurement = null;
     const oldEntities = current.entities;
-    setCurrent({ entities, warnings, ...(patterns ? { patterns } : {}) });
+    setCurrent({ entities, warnings, ...(patterns ? { patterns } : {}),
+      ...(annotationEnabled ? { cadAnnotations: retainAnnotationAnchors(nextAnnotations, entities) } : {}) });
     if (ids !== selected) selectedEdges.clear();
     selected = new Set([...ids].filter(id => canvasShows(byId.get(id))));
     updateWarnings(warnings);
@@ -1954,6 +2155,8 @@ export function mountCadEditor(container, { document: draft, onBack, onSaveDocum
   }
 
   function choose(next) {
+    if (savingPairs) return;
+    if (pairing) setPairing(false);
     closeContextMenu();
     clearPointerMove();
     cancelGesture();
@@ -1961,6 +2164,9 @@ export function mountCadEditor(container, { document: draft, onBack, onSaveDocum
     if (tool === next && ["measure", "measure-radius"].includes(tool)) next = "select";
     tool = next;
     selectedMeasurement = null;
+    selectedAnnotation = hoverAnnotation = leaderDraft = leaderHover = movingAnnotation = null;
+    canvas.classList.remove("is-annotation-hover");
+    if (next.startsWith("annotation-")) canvasLayers.add("text");
     drawingReference = false;
     copyMode = false;
     pastePlacement = null;
@@ -2376,17 +2582,23 @@ export function mountCadEditor(container, { document: draft, onBack, onSaveDocum
     else tracePrecisePath(entity, path, screen);
   }
 
-  function drawEntity(entity, highlighted = false, preview = false) {
+  function isSavedContour(entity) {
+    return savedPartEntityIds.has(entity.id) && !entity.importDamaged && !entity.notch;
+  }
+
+  function drawEntity(entity, highlighted = false, preview = false, focus = false, pair = false) {
     const cached = geometry(entity);
     const { bounds } = cached;
     const [minX, maxY] = world([-10, -10]);
     const [maxX, minY] = world([width + 10, height + 10]);
     const margin = entity.type === "spline" ? SPLINE_TOLERANCE_MM : 0;
     if (bounds[2] + margin < minX || bounds[0] - margin > maxX || bounds[3] + margin < minY || bounds[1] - margin > maxY) return;
-    const baseColor = entity.importDamaged ? "#b00020" : entity.notch ? CAD_NOTCH_COLOR : entity.reference ? CAD_REFERENCE_COLOR : "#171717";
-    const overlay = highlighted && (entity.importDamaged || entity.notch);
-    context.strokeStyle = highlighted ? CAD_SELECTED_COLOR : baseColor;
-    context.lineWidth = overlay ? 5 : highlighted ? 3 : preview || entity.notch || entity.importDamaged ? 2.25 : 1.5;
+    const saved = isSavedContour(entity);
+    const baseColor = entity.importDamaged ? "#b00020" : entity.notch ? CAD_NOTCH_COLOR : saved ? CAD_SAVED_PART_COLOR
+      : entity.reference ? CAD_REFERENCE_COLOR : "#171717";
+    const overlay = highlighted && (entity.importDamaged || entity.notch || saved);
+    context.strokeStyle = pair ? CAD_PAIR_COLOR : highlighted ? CAD_SELECTED_COLOR : baseColor;
+    context.lineWidth = focus || overlay ? 5 : highlighted ? 3 : preview || entity.notch || entity.importDamaged ? 2.25 : 1.5;
     context.setLineDash(entity.reference ? CAD_REFERENCE_DASH : []);
     context.beginPath();
     if (entity.type === "point") {
@@ -2628,6 +2840,7 @@ export function mountCadEditor(container, { document: draft, onBack, onSaveDocum
   }
 
   function draw() {
+    if (existingPart) positionPartSheet();
     context.setTransform(pixelRatio, 0, 0, pixelRatio, 0, 0);
     context.clearRect(0, 0, width, height);
     context.miterLimit = 2;
@@ -2645,17 +2858,36 @@ export function mountCadEditor(container, { document: draft, onBack, onSaveDocum
         || offsetPreview?.originals.has(entity.parentId || entity.id) || notchPreview?.ids.includes(entity.id)));
       context.globalAlpha = 1;
     }
+    if (shown === current.entities && !scalePreview) {
+      if (focusedSavedPart && !pairing) {
+        for (const entity of savedPartEntities()) if (canvasShows(entity)) drawEntity(entity, false, false, true);
+      }
+      const linkedIds = pairing ? (pairAnchor ? [pairAnchor] : []) : focusedSavedPart?.pairedPartIds ?? [];
+      const linkedEntities = new Set();
+      for (const id of linkedIds) {
+        for (const entity of savedPartEntities(savedPartsById.get(id) ?? null)) {
+          if (canvasShows(entity) && !linkedEntities.has(entity.id)) drawEntity(entity, false, false, true, !pairing);
+          linkedEntities.add(entity.id);
+        }
+      }
+      if (pairing && pairHover) {
+        for (const entity of savedPartEntities(pairHover.part)) {
+          if (canvasShows(entity)) drawEntity(entity, false, false, true, true);
+        }
+      }
+    }
     for (const entity of shown) {
       if (!canvasShows(entity) || offsetPreview || notchPreview) continue;
       if (isSelected(entity) && !scalePreview) drawEntity(entity, true);
       const edges = selectedEdges.get(entity.id);
       if (edges) {
+        const saved = isSavedContour(entity);
         context.strokeStyle = CAD_SELECTED_COLOR;
-        context.lineWidth = entity.importDamaged ? 4.5 : 3;
+        context.lineWidth = entity.importDamaged || saved ? 4.5 : 3;
         context.setLineDash(entity.reference ? CAD_REFERENCE_DASH : []);
         for (const index of edges) drawEdge(entity, index);
-        if (entity.importDamaged) {
-          context.strokeStyle = "#b00020";
+        if (entity.importDamaged || saved) {
+          context.strokeStyle = saved ? CAD_SAVED_PART_COLOR : "#b00020";
           context.lineWidth = 1.5;
           for (const index of edges) drawEdge(entity, index);
         }
@@ -2719,8 +2951,11 @@ export function mountCadEditor(container, { document: draft, onBack, onSaveDocum
     const measurementPreview = tool === "measure" && pending.length && previewPoint
       ? { points: [pending[0], previewPoint] }
       : tool === "measure-radius" && cursor ? radiusMeasurementAt(cursor) : null;
-    if (canvasFilter === "all" || tool === "measure" || tool === "measure-radius") drawMeasurements(measurementPreview);
+    if (showMeasurements() || tool === "measure" || tool === "measure-radius") drawMeasurements(measurementPreview);
     else measurementLabels = [];
+    if (mainDrawing && shown === current.entities && !printing) drawPairArrows();
+    if (annotationEnabled && canvasLayers.has("text") && !printing) drawAnnotations();
+    if (annotationDraft) positionAnnotationEditor();
     if (pending.length && DRAW[tool]) {
       context.fillStyle = "#171717";
       for (const p of pending) {
@@ -2916,7 +3151,7 @@ export function mountCadEditor(container, { document: draft, onBack, onSaveDocum
   }
 
   function measurementAt(point) {
-    if (canvasFilter !== "all") return null;
+    if (!showMeasurements()) return null;
     for (let index = measurementLabels.length - 1; index >= 0; index--) {
       const { x, y, length, measurement } = measurementLabels[index];
       if (within(point, [x, y, x + length, y + 20])) return measurement;
@@ -2930,6 +3165,241 @@ export function mountCadEditor(container, { document: draft, onBack, onSaveDocum
       tolerance = gap;
     }
     return nearest;
+  }
+
+  function leaderContact(point) {
+    const contact = hit(point, entity => inActiveGroup(entity) && !entity.notch && entity.type !== "point",
+      ARC_CONTOUR_SNAP_PX / scale, false);
+    if (!contact) return null;
+    const path = geometry(contact.entity).path;
+    const nearest = nearestSegment(contact.point, path);
+    return nearest?.total ? { anchor: contact.point, attachment: {
+      entityId: contact.entity.id, fraction: Math.max(0, Math.min(1, nearest.progress / nearest.total)),
+    } } : null;
+  }
+
+  function annotationAnchor(annotation) {
+    const { attachment } = annotation;
+    const entity = attachment && byId.get(attachment.entityId);
+    if (!entity) return annotation.anchor;
+    const cached = geometry(entity);
+    cached.annotationAnchors ??= new Map();
+    const { fraction } = attachment;
+    if (!cached.annotationAnchors.has(fraction)) {
+      let point = atProgress(cached.path, fraction)?.point;
+      if (point) {
+        if (entity.type === "circle") point = add(entity.center, radial(angle(sub(point, entity.center)), entity.radius));
+        else if (entity.type === "arc") point = closestOnArc(point, entity);
+        else if (entity.type === "ellipse") point = closestOnEllipse(point, entity, cached.path)?.point ?? point;
+        else if (entity.type === "polyline" && entity.bulges?.some(Boolean)) {
+          point = closestPolylineEdge(entity, point, Infinity)?.point ?? point;
+        }
+      }
+      cached.annotationAnchors.set(fraction, point);
+    }
+    return cached.annotationAnchors.get(fraction) ?? annotation.anchor;
+  }
+
+  function retainAnnotationAnchors(annotations, entities) {
+    if (!annotations.some(annotation => annotation.attachment)) return annotations;
+    const ids = new Set(entities.map(entity => entity.id));
+    return annotations.map(annotation => {
+      if (!annotation.attachment || ids.has(annotation.attachment.entityId)) return annotation;
+      const { attachment, ...detached } = annotation;
+      return { ...detached, anchor: annotationAnchor(annotation) };
+    });
+  }
+
+  function annotationFont() {
+    const size = Math.max(19, Math.min(54, 4.5 * scale));
+    context.font = `600 ${size}px "OpenGost Type B", sans-serif`;
+    return size;
+  }
+
+  function annotationOnScreen(annotation, fontSize) {
+    const [x, y] = screen(annotation.position);
+    const lines = annotation.text.split(/\r?\n/);
+    const lineHeight = fontSize * 1.2;
+    const right = x + Math.max(18, ...lines.map(line => context.measureText(line).width)) + 4;
+    const top = y - lines.length * lineHeight - 3;
+    const tip = annotation.kind === "leader" ? screen(annotationAnchor(annotation)) : null;
+    return { lines, x, y, right, top, lineHeight, tip, elbow: tip && [tip[0] > (x + right) / 2 ? right : x, y] };
+  }
+
+  function drawLeader(tip, elbow, fontSize) {
+    context.beginPath();
+    context.moveTo(...tip);
+    context.lineTo(...elbow);
+    context.stroke();
+    const head = sub(elbow, tip);
+    const length = norm(head);
+    if (length < 5) return;
+    const axis = mul(head, 1 / length);
+    const size = Math.min(length * .45, 22, Math.max(11, fontSize * .75));
+    const base = add(tip, mul(axis, size));
+    const wing = mul([-axis[1], axis[0]], size * .25);
+    context.beginPath();
+    context.moveTo(...tip);
+    context.lineTo(...add(base, wing));
+    context.lineTo(...sub(base, wing));
+    context.closePath();
+    context.fill();
+  }
+
+  function drawAnnotations() {
+    if (!current.cadAnnotations.length && !leaderDraft && !leaderHover) return;
+    context.save();
+    const fontSize = annotationFont();
+    context.textBaseline = "alphabetic";
+    context.textAlign = "left";
+    context.setLineDash([]);
+    for (const annotation of current.cadAnnotations) {
+      const dragging = gesture?.type === "annotation" && gesture.annotation === annotation;
+      const placing = annotation === movingAnnotation;
+      const position = dragging ? gesture.position : placing ? cursor : null;
+      const displayed = position ? { ...annotation, position } : annotation;
+      const { lines, x, y, right, top, lineHeight, tip, elbow } = annotationOnScreen(displayed, fontSize);
+      const selected = dragging || placing || annotation === selectedAnnotation || annotation.id === annotationDraft?.id;
+      const active = selected || annotation === hoverAnnotation;
+      if (selected) {
+        context.strokeStyle = CAD_SNAP_COLOR;
+        context.lineWidth = 1.5;
+        context.setLineDash([5, 4]);
+        context.strokeRect(x - 4, top - 3, right - x + 8, y - top + 7);
+        context.setLineDash([]);
+      }
+      context.fillStyle = context.strokeStyle = active ? CAD_SNAP_COLOR : "#171717";
+      context.lineWidth = active ? 2.5 : 1.8;
+      if (tip) {
+        drawLeader(tip, elbow, fontSize);
+        context.beginPath();
+        context.moveTo(x, y);
+        context.lineTo(right, y);
+        context.stroke();
+      }
+      lines.forEach((line, index) => context.fillText(line, x + (tip ? 2 : 0), y - 3 - (lines.length - 1 - index) * lineHeight));
+    }
+    const shelf = annotationDraft?.position ?? cursor;
+    if (leaderDraft && shelf && tool === "annotation-leader") {
+      context.fillStyle = context.strokeStyle = CAD_SNAP_COLOR;
+      context.lineWidth = 1.8;
+      drawLeader(screen(leaderDraft.anchor), screen(shelf), fontSize);
+    }
+    context.restore();
+    if (leaderHover && !leaderDraft) drawSnapMarker(leaderHover.anchor, "Контур", CAD_SNAP_COLOR);
+  }
+
+  function hitsAnnotation(point, { x, y, right, top, tip, elbow }) {
+    return point[0] >= x - 8 && point[0] <= right + 8 && point[1] >= top - 8 && point[1] <= y + 8
+      || tip && distance(point, projectToSegment(point, tip, elbow)) <= 8;
+  }
+
+  function annotationAt(point) {
+    if (!annotationEnabled || !canvasLayers.has("text")) return null;
+    context.save();
+    const fontSize = annotationFont();
+    const found = current.cadAnnotations.findLast(annotation => hitsAnnotation(point, annotationOnScreen(annotation, fontSize)));
+    context.restore();
+    return found ?? null;
+  }
+
+  function positionAnnotationEditor() {
+    const [x, y] = screen(annotationDraft.position);
+    const editorWidth = annotationEditor.offsetWidth;
+    const editorHeight = annotationEditor.offsetHeight;
+    const left = Math.max(8, Math.min(x, width - editorWidth - 8));
+    const top = Math.max(8, Math.min(y - editorHeight - 8 >= 8 ? y - editorHeight - 8 : y + 8, height - editorHeight - 8));
+    if (annotationEditor.style.left !== `${left}px`) annotationEditor.style.left = `${left}px`;
+    if (annotationEditor.style.top !== `${top}px`) annotationEditor.style.top = `${top}px`;
+  }
+
+  function editAnnotation(annotation) {
+    if (!annotation || annotationDraft || root.querySelector("dialog[open]")) return;
+    const exists = Boolean(annotation.text);
+    if (!exists && current.cadAnnotations.length >= MAX_ANNOTATIONS) {
+      log("Достигнут предел количества надписей и выносок.", true);
+      return;
+    }
+    annotationDraft = annotation;
+    views["annotation-title"].textContent = annotation.kind === "leader" ? "Выноска" : "Надпись";
+    fields.annotation.value = annotation.text;
+    fields.annotation.setCustomValidity("");
+    annotationEditor.hidden = false;
+    update();
+    fields.annotation.focus({ preventScroll: true });
+  }
+
+  function closeAnnotationEditor() {
+    annotationDraft = null;
+    annotationEditor.hidden = true;
+    if (tool.startsWith("annotation-")) choose("select");
+    else update();
+    canvas.focus({ preventScroll: true });
+  }
+
+  function selectAnnotation(annotation) {
+    selectedAnnotation = annotation;
+    selectedMeasurement = null;
+    selected.clear();
+    selectedEdges.clear();
+    update({ selectionFromCanvas: true });
+  }
+
+  function changeAnnotation(annotation, remove = false) {
+    const items = current.cadAnnotations;
+    const exists = items.some(item => item.id === annotation.id);
+    rememberEdit();
+    const cadAnnotations = remove ? items.filter(item => item.id !== annotation.id)
+      : exists ? items.map(item => item.id === annotation.id ? annotation : item) : [...items, annotation];
+    current = { ...current, cadAnnotations };
+    choose("select");
+    selectAnnotation(remove ? null : annotation);
+  }
+
+  function placeAnnotation(point, event) {
+    const position = toolPosition(point, event.altKey, event.shiftKey);
+    if (position.some(value => !Number.isFinite(value) || Math.abs(value) > MAX_COORDINATE)) {
+      log("Положение надписи выходит за пределы чертежа.", true);
+      return;
+    }
+    if (movingAnnotation) { changeAnnotation({ ...movingAnnotation, position }); return; }
+    if (tool === "annotation-leader" && !leaderDraft) {
+      leaderDraft = leaderContact(point);
+      if (!leaderDraft) log("Щёлкните рядом с линией контура, чтобы привязать стрелку.", true);
+      else log();
+      update();
+      return;
+    }
+    const leader = tool === "annotation-leader";
+    if (leader && distance(position, leaderDraft.anchor) * scale < 5) {
+      log("Укажите положение полки в стороне от стрелки.", true);
+      return;
+    }
+    editAnnotation({ id: newId(), kind: leader ? "leader" : "text", text: "", position, ...(leader ? leaderDraft : {}) });
+  }
+
+  function eraseAnnotations(points) {
+    if (!annotationEnabled || !canvasLayers.has("text") || !current.cadAnnotations.length) return false;
+    const stroke = points.map(screen);
+    context.save();
+    const fontSize = annotationFont();
+    const cadAnnotations = current.cadAnnotations.filter(annotation => {
+      const shape = annotationOnScreen(annotation, fontSize);
+      if (stroke.some(point => hitsAnnotation(point, shape))) return false;
+      if (stroke.length < 2) return true;
+      const { x, y, right, top, tip, elbow } = shape;
+      const a = [x - 8, top - 8], b = [right + 8, top - 8], c = [right + 8, y + 8], d = [x - 8, y + 8];
+      const segments = [[a, b], [b, c], [c, d], [d, a]];
+      if (tip) segments.push([tip, elbow]);
+      return !stroke.some((point, index) => index && segments.some(([start, end]) => intersection(stroke[index - 1], point, start, end)));
+    });
+    context.restore();
+    if (cadAnnotations.length === current.cadAnnotations.length) return false;
+    rememberEdit();
+    current = { ...current, cadAnnotations };
+    hoverAnnotation = null;
+    selectAnnotation(null);
+    return true;
   }
 
   function eraseMeasurements(points) {
@@ -2954,31 +3424,624 @@ export function mountCadEditor(container, { document: draft, onBack, onSaveDocum
     context.stroke();
   }
 
-  function fit(entities = current.entities) {
-    if (!entities.length) {
-      center = [0, 0];
-      scale = 1;
-    } else {
-      const box = [Infinity, Infinity, -Infinity, -Infinity];
-      for (const entity of entities) {
-        const bounds = geometry(entity).bounds;
-        box[0] = Math.min(box[0], bounds[0]);
-        box[1] = Math.min(box[1], bounds[1]);
-        box[2] = Math.max(box[2], bounds[2]);
-        box[3] = Math.max(box[3], bounds[3]);
-      }
-      if (!box.every(Number.isFinite)) return;
-      center = mix(box.slice(0, 2), box.slice(2), .5);
-      const availableWidth = Math.max(1, width - 56);
-      const availableHeight = Math.max(1, height - 56);
-      const contentWidth = box[2] - box[0];
-      const contentHeight = box[3] - box[1];
-      const fitted = contentWidth || contentHeight
-        ? Math.min(availableWidth / contentWidth, availableHeight / contentHeight)
-        : Math.min(availableWidth, availableHeight);
-      scale = clampViewScale(fitted, center);
+  function fittedView(entities, points = []) {
+    if (!entities.length && !points.length) return { center: [0, 0], scale: 1 };
+    const box = geometryBounds(points);
+    for (const entity of entities) {
+      const bounds = geometry(entity).bounds;
+      box[0] = Math.min(box[0], bounds[0]);
+      box[1] = Math.min(box[1], bounds[1]);
+      box[2] = Math.max(box[2], bounds[2]);
+      box[3] = Math.max(box[3], bounds[3]);
     }
+    if (!box.every(Number.isFinite)) return null;
+    const targetCenter = mix(box.slice(0, 2), box.slice(2), .5);
+    const availableWidth = Math.max(1, width - 56);
+    const availableHeight = Math.max(1, height - 56);
+    const contentWidth = box[2] - box[0];
+    const contentHeight = box[3] - box[1];
+    const fitted = contentWidth || contentHeight
+      ? Math.min(availableWidth / contentWidth, availableHeight / contentHeight)
+      : Math.min(availableWidth, availableHeight);
+    return { center: targetCenter, scale: clampViewScale(fitted, targetCenter) };
+  }
+
+  function partSheetGeometry() {
+    if (sheetEntities === current.entities) return sheet;
+    sheetEntities = current.entities;
+    const [left, bottom, right, top] = selectionBounds(sheetEntities) ?? [0, 0, 0, 0];
+    const { width: stampWidth, gap, frameInset } = PART_STAMP;
+    const drawingWidth = right - left;
+    const drawingHeight = top - bottom;
+    const unitsPerPixel = Math.max(drawingWidth / (2 * stampWidth), drawingHeight / stampWidth) || 1;
+    const contentWidth = Math.max(stampWidth, drawingWidth / unitsPerPixel);
+    const sheetWidth = contentWidth + 2 * frameInset;
+    const stampTop = drawingHeight / unitsPerPixel + gap + frameInset;
+    const origin = [right - (contentWidth + frameInset) * unitsPerPixel, top + frameInset * unitsPerPixel];
+    sheet = { origin, unitsPerPixel, sheetWidth, stampTop };
+    return sheet;
+  }
+
+  function positionPartSheet() {
+    const { origin, unitsPerPixel, sheetWidth, stampTop } = partSheetGeometry();
+    const [x, y] = screen(origin);
+    partSheet.style.width = `${sheetWidth}px`;
+    partSheet.style.paddingBlockStart = `${stampTop}px`;
+    partSheet.style.transform = `translate(${x}px, ${y}px) scale(${unitsPerPixel * scale})`;
+  }
+
+  function fit(entities = current.entities, includeSheet = entities === current.entities) {
+    stopSavedPartFocus();
+    const points = annotationEnabled && canvasLayers.has("text") ? current.cadAnnotations.flatMap(annotation =>
+      annotation.kind === "leader" ? [annotation.position, annotationAnchor(annotation)] : [annotation.position]) : [];
+    if (existingPart && includeSheet) {
+      const { origin, unitsPerPixel, sheetWidth, stampTop } = partSheetGeometry();
+      const sheetHeight = stampTop + partStamp.offsetHeight + PART_STAMP.frameInset;
+      const lowerRight = add(origin, mul([sheetWidth, -sheetHeight], unitsPerPixel));
+      points.push(origin, lowerRight);
+    }
+    const target = fittedView(entities.filter(canvasShows), points);
+    if (!target) return;
+    ({ center, scale } = target);
     draw();
+  }
+
+  function stopSavedPartFocus() {
+    if (savedPartFrame === null) return;
+    window.cancelAnimationFrame(savedPartFrame);
+    savedPartFrame = null;
+  }
+
+  function savedPartEntities(part = focusedSavedPart) {
+    return (part?.sourceEntityIds ?? []).map(id => byId.get(id)).filter(Boolean);
+  }
+
+  function partPairAnchor(part, toward = null, visibleOnly = false) {
+    const contours = savedPartEntities(part).filter(entity => !entity.notch && entity.type !== "point"
+      && (!visibleOnly || canvasShows(entity)));
+    if (!toward) {
+      const bounds = selectionBounds(contours);
+      return bounds && mix(bounds.slice(0, 2), bounds.slice(2), .5);
+    }
+    let nearest = null;
+    for (const entity of contours) {
+      const hit = nearestSegment(toward, geometry(entity).path);
+      if (hit && (!nearest || hit.miss < nearest.miss)) nearest = hit;
+    }
+    return nearest?.point ?? null;
+  }
+
+  function savedPairArrows() {
+    if (pairArrows?.entities === current.entities) return pairArrows.links;
+    const centers = new Map(), links = [];
+    function partCenter(part) {
+      if (!centers.has(part.id)) centers.set(part.id, partPairAnchor(part));
+      return centers.get(part.id);
+    }
+    for (const part of [...savedPartItems].sort((a, b) => a.id.localeCompare(b.id))) {
+      for (const id of (part.pairedPartIds ?? []).filter(id => part.id < id).sort()) {
+        const partner = savedPartsById.get(id);
+        if (!partner) continue;
+        const a = partCenter(part), b = partCenter(partner);
+        if (!a || !b) continue;
+        let from = partPairAnchor(part, b), to = partPairAnchor(partner, a);
+        if (!from || !to) continue;
+        if (distance(from, to) < EPSILON) {
+          from = partPairAnchor(part, add(a, [-MAX_COORDINATE, 0]));
+          to = partPairAnchor(partner, add(b, [MAX_COORDINATE, 0]));
+        }
+        const key = `${part.id}:${id}`;
+        if (!pairArrowStyles.has(key)) pairArrowStyles.set(key, pairArrowStyles.size);
+        const style = pairArrowStyles.get(key);
+        links.push({ key, partId: part.id, partnerId: id, from, to,
+          color: CAD_PAIR_COLORS[style % CAD_PAIR_COLORS.length], bend: style % 2 ? -1 : 1 });
+      }
+    }
+    pairArrows = { entities: current.entities, links };
+    return links;
+  }
+
+  function pairCurve(from, to, bendSide) {
+    const [dx, dy] = sub(to, from);
+    const length = Math.hypot(dx, dy);
+    if (length < 5) return null;
+    const bend = Math.min(84, Math.max(12, length * .24)) * bendSide / length;
+    const normal = [-dy * bend, dx * bend];
+    return { from, to, length, first: add(mix(from, to, .25), normal), last: add(mix(from, to, .75), normal) };
+  }
+
+  function pairArrowsAt(point) {
+    const matches = [];
+    const tolerance = 8;
+    for (const link of savedPairArrows()) {
+      const curve = pairCurve(screen(link.from), screen(link.to), link.bend);
+      if (!curve) continue;
+      const { from, to, first, last, length } = curve;
+      const margin = Math.min(12, length / 5);
+      if (distance(point, from) < margin || distance(point, to) < margin) continue;
+      const [left, top, right, bottom] = geometryBounds([from, first, last, to]);
+      if (!within(point, [left - tolerance, top - tolerance, right + tolerance, bottom + tolerance])) continue;
+      let gap = Infinity, previous = from;
+      for (let step = 1; step <= 16; step++) {
+        const t = step / 16;
+        const middle = mix(first, last, t);
+        const next = mix(mix(mix(from, first, t), middle, t), mix(middle, mix(last, to, t), t), t);
+        gap = Math.min(gap, distance(point, projectToSegment(point, previous, next)));
+        previous = next;
+      }
+      if (gap <= tolerance) matches.push({ link, gap });
+    }
+    const best = matches.reduce((nearest, { gap }) => Math.min(nearest, gap), Infinity);
+    return matches.filter(({ gap }) => gap <= best + 2).map(({ link }) => link);
+  }
+
+  function drawPairArrow(curve, color, bothEnds = true, selected = false) {
+    if (!curve) return;
+    const { from, to, first, last, length } = curve;
+    function head(tip, handle) {
+      const along = sub(tip, handle);
+      const [x, y] = mul(along, Math.min(10, length * .4) / norm(along));
+      const base = sub(tip, [x, y]);
+      context.moveTo(base[0] - y * .48, base[1] + x * .48);
+      context.lineTo(...tip);
+      context.lineTo(base[0] + y * .48, base[1] - x * .48);
+    }
+    context.save();
+    context.lineCap = context.lineJoin = "round";
+    context.strokeStyle = color;
+    context.lineWidth = selected ? 4.5 : 2.6;
+    context.setLineDash([4, 5]);
+    context.beginPath();
+    context.moveTo(...from);
+    context.bezierCurveTo(...first, ...last, ...to);
+    context.stroke();
+    context.setLineDash([]);
+    context.beginPath();
+    head(to, last);
+    if (bothEnds) head(from, first);
+    context.stroke();
+    context.restore();
+  }
+
+  function drawPairArrows() {
+    for (const { key, from, to, bend, color } of savedPairArrows()) {
+      drawPairArrow(pairCurve(screen(from), screen(to), bend), color, true, selectedPairArrow?.key === key);
+    }
+    if (!pairing || savingPairs) return;
+    const drag = gesture?.type === "pair-parts" ? gesture : null;
+    const point = drag ? world(drag.end) : cursor;
+    const anchor = drag?.anchor ?? savedPartsById.get(pairAnchor);
+    if (!point || (!anchor && !drag?.parts.length)) return;
+    const target = pairHover?.point ?? point;
+    const source = anchor ?? (drag.parts.length === 1 ? drag.parts[0] : null);
+    const start = source && partPairAnchor(source, target, true);
+    const from = start ? screen(start) : drag?.start;
+    if (from) drawPairArrow(pairCurve(from, screen(target), 1), CAD_PAIR_COLOR, false);
+  }
+
+  function updateSavedPartDetails(entities) {
+    const total = focusedSavedPart?.sourceEntityIds?.length ?? 0;
+    const message = !focusedSavedPart || entities.length && entities.length === total ? ""
+      : entities.length ? "На главном чертеже найдена часть контуров детали."
+      : "Контуры детали не найдены на главном чертеже.";
+    savedPartStatus.hidden = !message;
+    if (savedPartStatus.textContent !== message) savedPartStatus.textContent = message;
+    savedPartOpen.hidden = pairing || !message || !onOpenSavedPart;
+    const names = focusedSavedPart?.pairedParts?.map(part => part.name) ?? [];
+    savedPartPairs.hidden = pairing || !names.length;
+    savedPartPairs.textContent = names.length ? `Парные детали: ${names.join(", ")}` : "";
+  }
+
+  function updateSavedPartSelection(selection, selectionFromCanvas) {
+    if (!savedPartsPanel) return;
+    const families = new Set(selection.map(entity => entity.parentId || entity.id));
+    if (!selectionFromCanvas && families.size === savedPartSelection.size
+        && selection.every(entity => savedPartSelection.has(entity.parentId || entity.id))) return;
+    savedPartSelection = families;
+    if (focusedSavedPart) {
+      focusedSavedPart = null;
+      stopSavedPartFocus();
+      updateSavedPartDetails([]);
+    }
+    updateSavedPartRows(true);
+  }
+
+  function updateSavedPartRows(reveal = false) {
+    if (savedPartsContent.hidden) return;
+    let firstMatch, firstNewMatch;
+    for (const [index, part] of savedPartItems.entries()) {
+      const item = savedPartsList.children[index];
+      const row = item.firstElementChild;
+      const matches = pairing ? part.id === pairAnchor : focusedSavedPart ? part.id === focusedSavedPart.id : part.sourceEntityIds?.some(id => {
+        const entity = byId.get(id);
+        return entity && savedPartSelection.has(entity.parentId || id);
+      });
+      const pressed = String(Boolean(matches));
+      const linkedTo = pairing ? savedPartsById.get(pairAnchor) : focusedSavedPart;
+      row.dataset.pairRole = pairing && matches ? "anchor" : linkedTo?.pairedPartIds?.includes(part.id) ? "linked" : "";
+      if (row.getAttribute("aria-pressed") !== pressed) {
+        row.setAttribute("aria-pressed", pressed);
+        if (matches && !item.hidden) firstNewMatch ??= row;
+      }
+      if (matches && !item.hidden) firstMatch ??= row;
+    }
+    const row = firstNewMatch ?? firstMatch;
+    if (!reveal || !row) return;
+    const viewport = savedPartsResults.getBoundingClientRect();
+    const bounds = row.getBoundingClientRect();
+    if (bounds.top < viewport.top) savedPartsResults.scrollTop -= viewport.top - bounds.top + 4;
+    else if (bounds.bottom > viewport.bottom) savedPartsResults.scrollTop += bounds.bottom - viewport.bottom + 4;
+  }
+
+  function focusSavedPart(part) {
+    if (running || gesture || offsetPreview || notchPreview) return;
+    stopSavedPartFocus();
+    focusedSavedPart = part;
+    updateSavedPartRows();
+    const entities = savedPartEntities();
+    updateSavedPartDetails(entities);
+    const linked = (part.pairedPartIds ?? []).flatMap(id => savedPartEntities(savedPartsById.get(id) ?? null));
+    const target = (entities.length || linked.length) && fittedView([...entities, ...linked]);
+    if (!target || window.matchMedia("(prefers-reduced-motion: reduce)").matches) {
+      if (target) ({ center, scale } = target);
+      draw();
+      return;
+    }
+    const startCenter = center;
+    const startScale = scale;
+    const started = window.performance.now();
+    function step(now) {
+      const progress = Math.max(0, Math.min(1, (now - started) / 300));
+      const eased = 1 - (1 - progress) ** 3;
+      center = mix(startCenter, target.center, eased);
+      scale = clampViewScale(startScale * (target.scale / startScale) ** eased, center);
+      draw();
+      savedPartFrame = progress < 1 ? window.requestAnimationFrame(step) : null;
+    }
+    savedPartFrame = window.requestAnimationFrame(step);
+  }
+
+  function updatePairing(message = "") {
+    const anchor = savedPartsById.get(pairAnchor);
+    const selectedPair = pairArrowParts(selectedPairArrow);
+    if (!selectedPair) selectedPairArrow = null;
+    views["pair-tools"].hidden = !pairing;
+    actions["stop-pairing"].disabled = savingPairs;
+    actions["remove-pair"].hidden = !pairing || !selectedPair;
+    actions["remove-pair"].disabled = savingPairs;
+    pairStatus.textContent = message || (selectedPair ? pairArrowLabel(selectedPair) : anchor
+      ? `Укажите вторую деталь для «${anchor.name}». Щёлкните по стрелке, чтобы удалить связь.`
+      : "Протяните стрелку между деталями или выберите существующую связь щелчком по стрелке.");
+    pairCandidates.hidden = true;
+    pairCandidates.replaceChildren();
+    updatePairLinks(anchor);
+    canvas.classList.toggle("is-pairing", pairing);
+    updateSavedPartDetails(savedPartEntities());
+    updateSavedPartRows();
+    update();
+  }
+
+  function pairArrowParts(link) {
+    if (!link) return null;
+    const part = savedPartsById.get(link.partId);
+    const partner = savedPartsById.get(link.partnerId);
+    return part?.pairedPartIds?.includes(partner?.id) ? [part, partner] : null;
+  }
+
+  function pairArrowLabel([part, partner]) {
+    return `«${part.name}» ↔ «${partner.name}»`;
+  }
+
+  function selectPairArrow(link) {
+    if (savingPairs) return;
+    if (!pairing) setPairing(true);
+    if (!pairing) return;
+    pairAnchor = null;
+    selectedPairArrow = link;
+    cursor = null;
+    clearPairHover();
+    updatePairing();
+  }
+
+  function removeSelectedPair() {
+    const parts = pairing && pairArrowParts(selectedPairArrow);
+    if (!parts || savingPairs) return;
+    canvas.focus({ preventScroll: true });
+    void savePair(...parts, true);
+  }
+
+  function updatePairLinks(anchor) {
+    const links = anchor?.pairedParts ?? [];
+    pairLinks.hidden = !pairing || !links.length;
+    if (pairLinks.dataset.anchor !== (anchor?.id ?? "")) {
+      pairLinks.open = false;
+      pairLinks.dataset.anchor = anchor?.id ?? "";
+    }
+    const [summary, list] = pairLinks.children;
+    summary.textContent = `Связей: ${links.length}`;
+    list.replaceChildren(...links.map(part => {
+      const item = root.createElement("li");
+      const name = root.createElement("span");
+      name.textContent = part.name;
+      const remove = root.createElement("button");
+      remove.type = "button";
+      remove.className = "button";
+      remove.textContent = "Убрать";
+      remove.setAttribute("aria-label", `Убрать связь с деталью «${part.name}»`);
+      remove.disabled = savingPairs;
+      remove.addEventListener("click", () => void savePair(anchor, part, true));
+      item.append(name, remove);
+      return item;
+    }));
+  }
+
+  function setPairing(enabled, anchor = null) {
+    if (savingPairs) return;
+    if (enabled && (!savedPartItems.length || running || gesture || annotationDraft || offsetPreview || notchPreview)) return;
+    if (enabled && tool !== "select") choose("select");
+    if (gesture?.type === "pair-parts") cancelGesture();
+    pairing = enabled;
+    pairAnchor = anchor?.id ?? null;
+    selectedPairArrow = null;
+    cursor = hover = null;
+    clearPairHover();
+    stopSavedPartFocus();
+    updatePairing();
+    if (enabled) canvas.focus({ preventScroll: true });
+  }
+
+  function pickPairPart(part) {
+    if (savingPairs) return;
+    selectedPairArrow = null;
+    const anchor = savedPartsById.get(pairAnchor);
+    if (anchor && anchor.id !== part.id) void savePair(anchor, part);
+    else {
+      pairAnchor = part.id;
+      cursor = null;
+      updatePairing();
+    }
+  }
+
+  async function savePair(anchor, partner, remove = false) {
+    if (savingPairs) return;
+    pairAnchor = anchor.id;
+    cursor = null;
+    clearPairHover();
+    if (anchor.id === partner.id) {
+      updatePairing("Выберите другую деталь.");
+      return;
+    }
+    if (!remove && anchor.pairedPartIds?.includes(partner.id)) {
+      updatePairing(`«${anchor.name}» и «${partner.name}» уже связаны.`);
+      return;
+    }
+    savingPairs = true;
+    updatePairing(remove ? "Удаляем связь…" : "Сохраняем связь…");
+    let message;
+    try {
+      await onPairSavedParts(anchor.id, remove ? [] : [partner.id], remove ? [partner.id] : []);
+      message = remove ? `Связь с деталью «${partner.name}» убрана.` : `«${anchor.name}» и «${partner.name}» связаны.`;
+    } catch (error) {
+      message = error.message;
+    } finally {
+      savingPairs = false;
+      if (!lifecycle.signal.aborted) updatePairing(message);
+    }
+  }
+
+  function closedPairPaths(contours) {
+    const closed = [], open = [], nodes = new Map();
+    const tolerance = CONTOUR_ENDPOINT_TOLERANCE_MM;
+    function endpoint(point) {
+      const [x, y] = point.map(value => Math.floor(value / tolerance));
+      for (let dx = -1; dx <= 1; dx++) {
+        for (let dy = -1; dy <= 1; dy++) {
+          const match = nodes.get(`${x + dx},${y + dy}`)?.find(node => distance(node.point, point) <= tolerance);
+          if (match) return match;
+        }
+      }
+      const node = { point, edges: [] };
+      const key = `${x},${y}`;
+      if (!nodes.has(key)) nodes.set(key, []);
+      nodes.get(key).push(node);
+      return node;
+    }
+    for (const entity of contours) {
+      const { path } = geometry(entity);
+      if (path.length < 2) continue;
+      if (entity.closed || distance(path[0], path.at(-1)) <= tolerance) {
+        closed.push(distance(path[0], path.at(-1)) > EPSILON ? [...path, path[0]] : path);
+      } else {
+        const edge = { path, ends: [endpoint(path[0]), endpoint(path.at(-1))] };
+        for (const node of edge.ends) node.edges.push(edge);
+        open.push(edge);
+      }
+    }
+    // Imported outlines may be separate segments. Only use components that form an unbranched loop.
+    const visited = new Set();
+    for (const edge of open) {
+      if (visited.has(edge)) continue;
+      const component = [edge];
+      visited.add(edge);
+      let loop = true;
+      for (const item of component) {
+        for (const node of item.ends) {
+          if (node.edges.length !== 2) loop = false;
+          for (const other of node.edges) {
+            if (visited.has(other)) continue;
+            visited.add(other);
+            component.push(other);
+          }
+        }
+      }
+      if (loop) for (const item of component) closed.push([item.ends[0].point, ...item.path, item.ends[1].point]);
+    }
+    return closed;
+  }
+
+  function pairGeometryIndex() {
+    const layers = [...canvasLayers].join(",");
+    if (pairHitGeometry?.entities === current.entities && pairHitGeometry.items === savedPartItems
+        && pairHitGeometry.layers === layers) return pairHitGeometry;
+    const exact = new Map(), families = new Map();
+    const shapes = savedPartItems.flatMap(part => {
+      const contours = savedPartEntities(part).filter(entity => canvasShows(entity) && !entity.notch && entity.type !== "point");
+      const bounds = selectionBounds(contours);
+      if (!bounds) return [];
+      for (const entity of contours) {
+        for (const [index, id] of [[exact, entity.id], [families, entity.parentId || entity.id]]) {
+          if (!index.has(id)) index.set(id, new Set());
+          index.get(id).add(part);
+        }
+      }
+      return [{ part, bounds, contours }];
+    });
+    pairHitGeometry = { entities: current.entities, items: savedPartItems, layers, exact, families, shapes };
+    return pairHitGeometry;
+  }
+
+  function pairCandidatesAt(point, sourceId = null) {
+    const { exact, families, shapes } = pairGeometryIndex();
+    const matches = [];
+    const source = savedPartsById.get(sourceId);
+    const partsFor = entity => exact.get(entity.id) ?? families.get(entity.parentId || entity.id);
+    const eligible = entity => {
+      if (entity.notch || entity.type === "point") return false;
+      const parts = partsFor(entity);
+      return Boolean(parts && (parts.size > 1 || !parts.has(source)));
+    };
+    hit(point, eligible, 14 / scale, false, null, (entity, gap) => { matches.push({ entity, gap }); });
+    const closest = matches.reduce((best, match) => Math.min(best, match.gap), Infinity);
+    const candidates = new Set();
+    for (const { entity, gap } of matches) {
+      if (gap > closest + 1 / scale) continue;
+      for (const part of partsFor(entity)) if (part.id !== sourceId) candidates.add(part);
+    }
+    if (candidates.size) return [...candidates];
+    const [x, y] = point;
+    return shapes.filter(shape => {
+      if (shape.part.id === sourceId || !within(point, shape.bounds)) return false;
+      let inside = false;
+      for (const path of (shape.paths ??= closedPairPaths(shape.contours))) {
+        for (let i = 1; i < path.length; i++) {
+          const [ax, ay] = path[i - 1], [bx, by] = path[i];
+          if ((ay > y) !== (by > y) && x < ax + (bx - ax) * (y - ay) / (by - ay)) inside = !inside;
+        }
+      }
+      return inside;
+    }).map(shape => shape.part);
+  }
+
+  function clearPairHover() {
+    pairHover = null;
+    pairTargetLabel.hidden = true;
+  }
+
+  function updatePairHover(point, sourceId) {
+    const candidates = pairCandidatesAt(point, sourceId);
+    const part = candidates.length === 1 ? candidates[0] : null;
+    const contact = part && partPairAnchor(part, point, true);
+    pairHover = contact ? { part, point: contact } : null;
+    const text = part ? `Цель: ${part.name}` : candidates.length ? "Под указателем несколько деталей" : "";
+    if (pairTargetLabel.textContent !== text) pairTargetLabel.textContent = text;
+    pairTargetLabel.hidden = !text;
+  }
+
+  function choosePairCandidate(candidates, prompt, action) {
+    if (candidates.length === 1) { action(candidates[0]); return; }
+    if (!candidates.length) { updatePairing("Сохранённая деталь не найдена. Выберите её в списке или на чертеже."); return; }
+    updatePairing(prompt);
+    for (const part of candidates) {
+      const choice = root.createElement("button");
+      choice.type = "button";
+      choice.className = "button";
+      choice.textContent = [part.name, part.folderPath || part.folder].filter(Boolean).join(" · ");
+      choice.addEventListener("click", () => {
+        canvas.focus({ preventScroll: true });
+        action(part);
+      });
+      pairCandidates.append(choice);
+    }
+    pairCandidates.hidden = false;
+    pairCandidates.firstElementChild.focus({ preventScroll: true });
+  }
+
+  function filterSavedParts() {
+    const normalize = value => value.toLocaleLowerCase("ru-RU").replaceAll("ё", "е");
+    const words = normalize(savedPartsSearch.value).split(/\s+/).filter(Boolean);
+    let count = 0;
+    for (const [index, part] of savedPartItems.entries()) {
+      const text = normalize(`${part.name} ${part.folder ?? ""}`);
+      const matches = words.every(word => text.includes(word));
+      savedPartsList.children[index].hidden = !matches;
+      if (matches) count++;
+    }
+    savedPartsList.hidden = count === 0;
+    savedPartsNoMatches.hidden = !savedPartItems.length || count > 0;
+  }
+
+  function setSavedParts(items, { loading = false, error = "" } = {}) {
+    if (!savedPartsPanel || lifecycle.signal.aborted) return;
+    const focusedRow = savedPartsList.contains(root.activeElement) ? root.activeElement.dataset.savedPart : null;
+    const previousPart = focusedSavedPart;
+    savedPartItems = items;
+    savedPartsById = new Map(items.map(part => [part.id, part]));
+    if (!savedPartsById.has(pairAnchor)) pairAnchor = null;
+    pairArrows = null;
+    const nextEntityIds = new Set(items.flatMap(part => part.sourceEntityIds ?? []));
+    savedPartEntityIds = nextEntityIds;
+    focusedSavedPart = items.find(part => part.id === previousPart?.id) ?? null;
+    if (!focusedSavedPart) stopSavedPartFocus();
+    const rows = items.map(part => {
+      const item = root.createElement("li");
+      const button = root.createElement("button");
+      button.type = "button";
+      button.className = "button cad-saved-part";
+      button.dataset.savedPart = part.id;
+      if (onEditSavedPart) button.title = "Двойной щелчок открывает деталь на редактирование";
+      button.setAttribute("aria-pressed", "false");
+      const name = root.createElement("span");
+      name.textContent = part.name;
+      button.append(name);
+      if (part.folder) {
+        const folder = root.createElement("small");
+        folder.textContent = part.folder;
+        button.append(folder);
+      }
+      if (part.pairedPartIds?.length) {
+        const badge = root.createElement("small");
+        badge.className = "cad-saved-part-pair-badge";
+        badge.textContent = `Парные детали: ${part.pairedPartIds.length}`;
+        if (part.pairedParts?.length) badge.title = part.pairedParts.map(other => other.name).join(", ");
+        button.append(badge);
+      }
+      item.append(button);
+      return item;
+    });
+    savedPartsList.replaceChildren(...rows);
+    filterSavedParts();
+    if (focusedRow) {
+      const button = rows.find(item => !item.hidden && item.firstChild.dataset.savedPart === focusedRow)?.firstChild ?? savedPartsSearch;
+      button.focus({ preventScroll: true });
+    }
+    const message = error || (loading ? "Загружаем сохранённые детали…" : rows.length ? ""
+      : "Выделите контуры и нажмите «Сохранить деталь», чтобы добавить её в список.");
+    savedPartsStatus.hidden = !message;
+    if (savedPartsStatus.textContent !== message) savedPartsStatus.textContent = message;
+    updateSavedPartDetails(savedPartEntities());
+    updateSavedPartRows(!focusedSavedPart);
+    if (pairing) updatePairing();
+    else update();
+  }
+
+  function showSavedParts(open) {
+    savedPartsContent.hidden = !open;
+    savedPartsPanel.querySelector("h2").hidden = !open;
+    const label = open ? "Свернуть сохранённые детали" : "Показать сохранённые детали";
+    savedPartsToggle.setAttribute("aria-expanded", String(open));
+    savedPartsToggle.setAttribute("aria-label", label);
+    savedPartsToggle.title = label;
+    if (open) updateSavedPartRows(true);
   }
 
   function closestOnArc(point, arc) {
@@ -3037,7 +4100,7 @@ export function mountCadEditor(container, { document: draft, onBack, onSaveDocum
     return found;
   }
 
-  function hit(point, accepted = () => true, tolerance = 8 / scale, preferNotch = true, edgeKind = null) {
+  function hit(point, accepted = () => true, tolerance = 8 / scale, preferNotch = true, edgeKind = null, onMatch = null) {
     let miss = tolerance;
     let found = null;
     for (const entity of current.entities) {
@@ -3045,7 +4108,8 @@ export function mountCadEditor(container, { document: draft, onBack, onSaveDocum
       const cached = geometry(entity);
       const { path, bounds } = cached;
       const [x, y] = point;
-      const margin = miss + (entity.type === "spline" ? SPLINE_TOLERANCE_MM : 0);
+      const threshold = onMatch ? tolerance : miss;
+      const margin = threshold + (entity.type === "spline" ? SPLINE_TOLERANCE_MM : 0);
       if (x < bounds[0] - margin || x > bounds[2] + margin || y < bounds[1] - margin || y > bounds[3] + margin) continue;
       let candidate;
       if (entity.type === "point") {
@@ -3057,12 +4121,13 @@ export function mountCadEditor(container, { document: draft, onBack, onSaveDocum
         const nearest = closestOnArc(point, entity);
         candidate = { miss: distance(point, nearest), point: nearest };
       } else if (entity.type === "polyline") {
-        candidate = closestPolylineEdge(entity, point, miss, edgeKind);
+        candidate = closestPolylineEdge(entity, point, threshold, edgeKind);
       } else if (entity.type === "ellipse") {
         candidate = closestOnEllipse(point, entity, path);
       } else {
         candidate = nearestSegment(point, viewportPath(entity, cached));
       }
+      if (candidate?.miss <= tolerance) onMatch?.(entity, candidate.miss);
       if (candidate && candidate.miss <= miss && !(preferNotch && found?.entity.notch && !entity.notch && candidate.miss === miss)) {
         miss = candidate.miss;
         found = { entity, point: candidate.point, edge: candidate.index, direction: candidate.direction };
@@ -4385,6 +5450,7 @@ export function mountCadEditor(container, { document: draft, onBack, onSaveDocum
 
   function removeSelected() {
     if (running || gesture || offsetPreview || notchPreview) return;
+    if (selectedAnnotation) { changeAnnotation(selectedAnnotation, true); return; }
     if (selectedMeasurement) {
       changeMeasurements(measurements.filter(measurement => measurement !== selectedMeasurement));
       return;
@@ -4433,6 +5499,11 @@ export function mountCadEditor(container, { document: draft, onBack, onSaveDocum
   function onPointerDown(event) {
     if (!event.isPrimary && event.pointerType !== "mouse") return;
     if (gesture || ![0, 1, 2].includes(event.button)) return;
+    if (annotationDraft && event.button !== 1 && !spacePressed) {
+      event.preventDefault();
+      return;
+    }
+    stopSavedPartFocus();
     if (event.button === 0 && copyArray) {
       copyArray = null;
       arrayInput = "";
@@ -4445,7 +5516,18 @@ export function mountCadEditor(container, { document: draft, onBack, onSaveDocum
       gesture = { type: "pan", start, center, pointerId: event.pointerId };
     } else if (event.button === 0 && !running && !notchPreview) {
       const point = world(start);
-      if (tool === "offset") {
+      if (pairing) {
+        event.preventDefault();
+        if (savingPairs) return;
+        const anchor = savedPartsById.get(pairAnchor);
+        const parts = anchor ? [anchor] : pairCandidatesAt(point);
+        gesture = { type: "pair-parts", start, end: start, anchor, parts, pointerId: event.pointerId };
+        if (anchor) updatePairHover(point, anchor.id);
+      } else if (tool.startsWith("annotation-")) {
+        event.preventDefault();
+        placeAnnotation(point, event);
+        return;
+      } else if (tool === "offset") {
         if (!offsetPreview) startOffset(point);
         else {
           updateOffsetDistance(point);
@@ -4485,9 +5567,12 @@ export function mountCadEditor(container, { document: draft, onBack, onSaveDocum
         draw();
       } else {
         const selection = gripOwner();
+        const annotation = tool === "select" && !event.shiftKey && !event.altKey ? annotationAt(start) : null;
         const grip = selection && !(tool === "select" && measurementAt(start))
           && Array.from(selectedGrips(selection)).find(([, p]) => distance(screen(p), start) <= 7);
-        if (!event.shiftKey && !event.altKey && grip) {
+        if (annotation) {
+          gesture = { type: "annotation", annotation, start, pointerId: event.pointerId };
+        } else if (!event.shiftKey && !event.altKey && grip) {
           gesture = { type: "grip", id: selection.id, index: grip[0], start, pointerId: event.pointerId };
         } else {
           gesture = { type: "marquee", start, end: start, shift: event.shiftKey, pointerId: event.pointerId };
@@ -4527,11 +5612,28 @@ export function mountCadEditor(container, { document: draft, onBack, onSaveDocum
     if (event) movePointer(event);
   }
 
+  function draggedAnnotationPosition(gesture, point) {
+    const position = add(gesture.annotation.position, sub(world(point), world(gesture.start)));
+    return position.every(value => Number.isFinite(value) && Math.abs(value) <= MAX_COORDINATE) ? position : null;
+  }
+
   function movePointer(event) {
     if (gesture && gesture.pointerId !== event.pointerId) return;
     const at = screenEvent(event);
     const point = world(at);
     lastPointer = { at, alt: event.altKey, shift: event.shiftKey };
+    if (gesture?.type === "pair-parts") {
+      gesture.end = at;
+      if (gesture.parts.length) updatePairHover(point, gesture.anchor?.id ?? (gesture.parts.length === 1 ? gesture.parts[0].id : null));
+      draw();
+      return;
+    }
+    if (pairing && !gesture) {
+      cursor = point;
+      if (pairAnchor && !savingPairs) updatePairHover(point, pairAnchor);
+      draw();
+      return;
+    }
     if (gesture?.type === "pan") {
       const [x, y] = sub(at, gesture.start);
       center = add(gesture.center, [-x / scale, y / scale]);
@@ -4539,6 +5641,10 @@ export function mountCadEditor(container, { document: draft, onBack, onSaveDocum
       gesture.end = at;
     } else if (gesture?.type === "erase") {
       addErasePoint(gesture.points, point);
+    } else if (gesture?.type === "annotation") {
+      gesture.position = draggedAnnotationPosition(gesture, at);
+      draw();
+      return;
     } else if (gesture?.type === "scale") {
       if (distance(gesture.start, at) > 3) updateScaleGesture(point, event.shiftKey, event.altKey);
       else gesture.parameters = null;
@@ -4560,7 +5666,10 @@ export function mountCadEditor(container, { document: draft, onBack, onSaveDocum
       return;
     }
     const picking = tool === "select" || tool.startsWith("notch") || tool === "erase" && event.shiftKey;
-    hover = !gesture && !offsetPreview && !notchPreview && picking ? pickAt(location)?.entity : null;
+    hoverAnnotation = !gesture && tool === "select" && !annotationDraft ? annotationAt(at) : null;
+    canvas.classList.toggle("is-annotation-hover", Boolean(hoverAnnotation));
+    hover = !hoverAnnotation && !gesture && !offsetPreview && !notchPreview && picking ? pickAt(location)?.entity : null;
+    if (tool === "annotation-leader" && !leaderDraft && !gesture) leaderHover = leaderContact(location);
     if (gesture?.type === "scale" && gesture.parameters) {
       cursor = snap || location;
     } else if ((picking || tool === "erase" || tool === "scale" || tool === "measure-radius") && gesture?.type !== "grip") {
@@ -4795,7 +5904,7 @@ export function mountCadEditor(container, { document: draft, onBack, onSaveDocum
     if (!views.finish.hidden) {
       currentCommand.push(menuControl(actions.finish, "polyline", "Завершить"), menuControl(actions.close, "rectangle", "Замкнуть"));
     }
-    if (tool !== "select") currentCommand.push({ label: "Отменить команду", icon: "select", run: () => choose("select") });
+    if (tool !== "select" || pairing) currentCommand.push({ label: "Отменить команду", icon: "select", run: () => choose("select") });
     const drawCommands = Object.entries(DRAW).map(([key, { label }]) => menuControl(buttons[key], key, label));
     const viewCommands = [menuControl(actions.fit, "fit", "Вписать чертёж"), menuControl(actions.undo, "undo"), menuControl(actions.redo, "redo")];
     return [currentCommand, drawCommands, viewCommands];
@@ -4806,13 +5915,28 @@ export function mountCadEditor(container, { document: draft, onBack, onSaveDocum
     closeContextMenu();
     flushPointerMove();
     showTools(false);
-    const item = tool === "select" ? hit(world(at), inActiveGroup) : null;
+    const links = onPairSavedParts ? pairArrowsAt(at) : [];
+    const item = !links.length && tool === "select" ? hit(world(at), inActiveGroup) : null;
     if (item && !selected.has(item.entity.id) && !selected.has(item.entity.parentId) && !selectedEdges.has(item.entity.id)) {
       selectHit(item, false, false);
       update();
     }
-    const groups = item ? selectionMenu(item) : drawingMenu();
-    contextMenu.setAttribute("aria-label", item ? "Команды выделения" : "Инструменты чертежа");
+    const groups = links.length ? [links.map(link => ({
+      label: links.length === 1 ? "Удалить связь" : `Выбрать связь ${pairArrowLabel(pairArrowParts(link))}`,
+      icon: links.length === 1 ? "erase" : "pair-parts",
+      run: () => {
+        selectPairArrow(link);
+        if (links.length === 1) removeSelectedPair();
+      },
+    }))] : item ? selectionMenu(item) : drawingMenu();
+    const candidates = !links.length && onPairSavedParts && savedPartItems.length ? pairCandidatesAt(world(at)) : [];
+    if (candidates.length) {
+      groups.unshift([{ label: "Связать детали", icon: "pair-parts", run: () => {
+        setPairing(true);
+        if (pairing) choosePairCandidate(candidates, "Выберите исходную деталь.", part => setPairing(true, part));
+      } }]);
+    }
+    contextMenu.setAttribute("aria-label", links.length ? "Связи деталей" : item ? "Команды выделения" : "Инструменты чертежа");
     for (const group of groups.filter(commands => commands.length)) {
       if (contextMenu.childElementCount) {
         const separator = root.createElement("hr");
@@ -4852,6 +5976,32 @@ export function mountCadEditor(container, { document: draft, onBack, onSaveDocum
     if (!cancelled && completed.type === "grip" && dragged) updateGrip(world(end), event.altKey, event.shiftKey);
     if (!cancelled && completed.type === "scale" && dragged) updateScaleGesture(world(end), event.shiftKey, event.altKey);
     cancelGesture();
+    if (completed.type === "pair-parts") {
+      cursor = null;
+      clearPairHover();
+      if (cancelled || !within(end, [0, 0, width, height])) { draw(); return; }
+      const links = dragged ? [] : pairArrowsAt(end);
+      if (links.length) {
+        const choices = links.map(link => ({ link, name: pairArrowLabel(pairArrowParts(link)) }));
+        choosePairCandidate(choices, "Выберите связь.", ({ link }) => selectPairArrow(link));
+        return;
+      }
+      selectedPairArrow = null;
+      const connect = anchor => choosePairCandidate(pairCandidatesAt(world(end), anchor.id),
+        "Выберите вторую деталь.", partner => void savePair(anchor, partner));
+      if (completed.anchor) connect(completed.anchor);
+      else {
+        choosePairCandidate(completed.parts, "Выберите исходную деталь.", dragged ? connect : pickPairPart);
+      }
+      return;
+    }
+    if (completed.type === "annotation") {
+      if (cancelled) { draw(); return; }
+      const position = dragged && draggedAnnotationPosition(completed, end);
+      if (position) changeAnnotation({ ...completed.annotation, position });
+      else selectAnnotation(completed.annotation);
+      return;
+    }
     if (completed.type === "scale") {
       if (cancelled || dragged) scaleSide = null;
       update();
@@ -4862,9 +6012,11 @@ export function mountCadEditor(container, { document: draft, onBack, onSaveDocum
     }
     if (!cancelled && completed.type === "erase") {
       addErasePoint(completed.points, world(end));
-      if (canvasFilter === "all" && measurements.length && eraseMeasurements(completed.points)) return;
+      if (eraseAnnotations(completed.points)) return;
+      if (showMeasurements() && measurements.length && eraseMeasurements(completed.points)) return;
       void editOnServer("trim-quick", {
-        stroke: completed.points, tolerance: 8 / scale, groupPath: activeGroup, preserveIntersections: true, canvasFilter,
+        stroke: completed.points, tolerance: 8 / scale, groupPath: activeGroup, preserveIntersections: true,
+        canvasLayers: GEOMETRY_LAYERS.filter(layer => canvasLayers.has(layer)),
       });
       return;
     }
@@ -4873,11 +6025,16 @@ export function mountCadEditor(container, { document: draft, onBack, onSaveDocum
       return;
     }
     if (!cancelled && completed.type === "marquee") {
+      selectedAnnotation = !dragged && tool === "select" ? annotationAt(end) : null;
+      if (selectedAnnotation) {
+        selectAnnotation(selectedAnnotation);
+        return;
+      }
       selectedMeasurement = !dragged && tool === "select" ? measurementAt(end) : null;
       if (selectedMeasurement) {
         selected.clear();
         selectedEdges.clear();
-        update();
+        update({ selectionFromCanvas: true });
         return;
       }
       if (dragged) {
@@ -4913,7 +6070,7 @@ export function mountCadEditor(container, { document: draft, onBack, onSaveDocum
           if (group) {
             if (!groups.has(group)) groups.set(group, { ids: [], matches: [] });
             const entry = groups.get(group);
-            if (!entity.parentId || canvasFilter === "notches") entry.ids.push(entity.id);
+            if (!entity.parentId || !canvasShows(byId.get(entity.parentId))) entry.ids.push(entity.id);
             entry.matches.push(matches);
           } else if (matches) include(entity.id);
         }
@@ -4926,7 +6083,7 @@ export function mountCadEditor(container, { document: draft, onBack, onSaveDocum
         selectHit(item, completed.shift, event.altKey);
       }
     }
-    update();
+    update({ selectionFromCanvas: !cancelled && completed.type === "marquee" });
   }
 
   async function seamSignature(entities) {
@@ -5205,13 +6362,18 @@ export function mountCadEditor(container, { document: draft, onBack, onSaveDocum
       };
       const moveMeasurements = items => items.map(item => ({ ...item, points: item.points.map(translate) }));
       for (const snapshot of [...previous, ...future]) {
-        snapshot.drawing = { ...snapshot.drawing, entities: snapshot.drawing.entities.map(moveEntity) };
+        const notes = snapshot.drawing.cadAnnotations?.map(annotation => ({ ...annotation, position: translate(annotation.position),
+          ...(annotation.anchor ? { anchor: translate(annotation.anchor) } : {}) }));
+        snapshot.drawing = { ...snapshot.drawing, entities: snapshot.drawing.entities.map(moveEntity),
+          ...(notes ? { cadAnnotations: notes } : {}) };
         snapshot.measurements = moveMeasurements(snapshot.measurements);
       }
       measurements = moveMeasurements(measurements);
       center = translate(center);
     }
-    setCurrent({ ...drawing, entities: result.entities, warnings: result.warnings ?? drawing.warnings });
+    setCurrent({ ...drawing, entities: result.entities, warnings: result.warnings ?? drawing.warnings,
+      ...(annotationEnabled ? { cadAnnotations: result.cadAnnotations ?? drawing.cadAnnotations } : {}) });
+    selectedAnnotation = null;
     if (offset.some(value => Math.abs(value) > 1e-8)) choose("select");
     updateWarnings(current.warnings);
   }
@@ -5225,45 +6387,46 @@ export function mountCadEditor(container, { document: draft, onBack, onSaveDocum
     "cancel-parameters": cancelParameters,
     "relocate-notch": () => submitParameters(true),
     import: () => fields.file.click(),
-    "part-legend": () => {
-      const opening = views["part-legend"].hidden;
-      if (opening) partLegendEnabled = true;
-      showPartLegend(opening);
-      if (opening) fields["part-developer"].focus();
-    },
-    "remove-part-legend": () => {
-      partLegendEnabled = false;
-      showPartLegend(false);
-      actions["part-legend"].focus();
-    },
     save: () => perform(async () => {
       await reverseEdit;
       if (patternWorkspace?.busy()) throw new Error("Дождитесь окончания операции в 3D.");
       await projectionRequest;
       await projectionMerge;
       const name = fields.name.value.trim();
-      if (!name) throw new Error("Введите название чертежа.");
+      if (!name) throw new Error(mainDrawing ? "Введите название главного чертежа." : "Введите название чертежа.");
       const savedAttachment = model3d;
       const savedDrawing = current;
       const pattern = draft?.pattern;
       const checkSewing = pattern?.seamSignature &&
         await seamSignature(current.entities) !== pattern.seamSignature;
+      await defaultDeveloperReady;
+      await developerPicker?.commit();
+      const legend = existingPart ? partLegend() : null;
+      const developer = fields["drawing-developer"].value.trim();
       const result = await onSaveDocument({ name, ...savedDrawing,
+        ...(annotationEnabled ? { cadAnnotations: savedDrawing.cadAnnotations.map(annotation => annotation.kind === "leader"
+          ? { ...annotation, anchor: annotationAnchor(annotation) } : annotation) } : {}),
         ...(checkSewing ? { pattern: { ...pattern, checkSewing: true } } : {}),
-        ...(existingPart ? { partLegend: partLegend() } : {}),
+        ...(legend ? { partLegend: { ...legend, employeeComments: "" } } : {}),
+        ...(mainDrawing ? { developer } : {}),
         ...(sketchupDesign && savedAttachment ? { model3d: savedAttachment } : {}) });
-      if (lifecycle.signal.aborted) return;
+      if (lifecycle.signal.aborted || result === false) return;
       if (existingPart && Array.isArray(result?.entities)) {
         adoptSavedPart(savedDrawing, result);
-        savedLegend = result.partLegend ?? null;
-        partLegendEnabled = Boolean(savedLegend);
-        readPartLegend(savedLegend);
+        if (result.partLegend?.developer) followsDeveloperDefault = false;
+        readPartLegend(result.partLegend);
+      }
+      if (mainDrawing) {
+        savedDrawingDeveloper = result?.developer ?? developer;
+        fields["drawing-developer"].value = savedDrawingDeveloper;
+        if (savedDrawingDeveloper) followsDeveloperDefault = false;
       }
       saved = existingPart ? current : savedDrawing;
       savedName = name;
       savedModel3d = savedAttachment;
       fields.name.value = name;
-      log(layoutPart ? "Деталь обновлена в раскладке." : existingPart ? "Изменения детали сохранены в реестре." : "Чертёж сохранён.");
+      log(layoutPart ? "Деталь обновлена в раскладке." : existingPart ? "Изменения детали сохранены в реестре."
+        : mainDrawing ? "Главный чертёж сохранён." : "Чертёж сохранён.");
       if (result?.closeEditor) await onBack();
     }),
     part: () => perform(async () => {
@@ -5279,14 +6442,19 @@ export function mountCadEditor(container, { document: draft, onBack, onSaveDocum
         return unbound;
       });
       const changedSeam = pattern?.seamSignature && await seamSignature(entities) !== pattern.seamSignature;
+      await defaultDeveloperReady;
+      await developerPicker?.commit();
+      const developer = fields["drawing-developer"].value.trim();
+      const legend = existingPart ? partLegend() : mainDrawing && developer ? { developer } : null;
       const result = await onSavePart({ entities, pattern: changedSeam ? { ...pattern, checkSewing: true } : pattern,
-        ...(existingPart && partLegendEnabled ? { partLegend: partLegend() } : {}) });
+        ...(mainDrawing ? { sourceEntityIds: entities.map(entity => entity.id) } : {}),
+        ...(legend ? { partLegend: legend } : {}) });
       if (lifecycle.signal.aborted || result === false) return;
       const warnings = result?.warnings || [];
       updateWarnings([...current.warnings, ...warnings]);
       log("Деталь сохранена в реестре.");
     }),
-    fit: () => fit(offsetPreview ? previewEntities() : current.entities),
+    fit: () => fit(offsetPreview ? previewEntities() : current.entities, true),
     "erase-selection": removeSelected,
     "repair-part": () => editOnServer("repair-part", { ids: [...new Set([...selected, ...selectedEdges.keys()])] }),
     "close-outline": () => {
@@ -5320,6 +6488,15 @@ export function mountCadEditor(container, { document: draft, onBack, onSaveDocum
       .filter(id => simplifiable(byId.get(id))) }),
     "remove-measurement": () => changeMeasurements(measurements.slice(0, -1)),
     "clear-measurements": () => { pending = []; changeMeasurements([]); },
+    "edit-annotation": () => editAnnotation(selectedAnnotation),
+    "move-annotation": () => {
+      const annotation = selectedAnnotation;
+      if (!annotation) return;
+      choose("annotation-move");
+      movingAnnotation = annotation;
+    },
+    "delete-annotation": () => { if (selectedAnnotation) changeAnnotation(selectedAnnotation, true); },
+    "cancel-annotation": closeAnnotationEditor,
     "apply-notches": () => {
       if (!notchPreview) return;
       const { entities, warnings, ids } = notchPreview;
@@ -5349,10 +6526,11 @@ export function mountCadEditor(container, { document: draft, onBack, onSaveDocum
     if (actionHandlers[key]) button.addEventListener("click", actionHandlers[key], listener);
   }
   for (const button of filterButtons) {
-    button.addEventListener("click", () => selectCanvasFilter(button.dataset.canvasFilter), listener);
+    button.addEventListener("click", () => toggleCanvasLayer(button.dataset.canvasFilter), listener);
   }
   for (const [key, button] of Object.entries(buttons)) {
     button.addEventListener("click", () => {
+      if (key === "pair-parts") { setPairing(!pairing); return; }
       if (key === tool && hasDrawingMode(key)) {
         drawingReference = !drawingReference;
         update();
@@ -5370,7 +6548,53 @@ export function mountCadEditor(container, { document: draft, onBack, onSaveDocum
     if (!toolsPanel.hidden && !toolsPanel.contains(event.target) && !actions.tools.contains(event.target)) showTools(false);
     if (!contextMenu.contains(event.target)) closeContextMenu();
   }, listener);
-  const shortcutControls = { ...buttons, ...Object.fromEntries(["import", "save", "part", "join", "close-outline", "fillet",
+  savedPartsToggle?.addEventListener("click", () => showSavedParts(savedPartsContent.hidden), listener);
+  actions["stop-pairing"].addEventListener("click", () => {
+    setPairing(false);
+    pairStart.focus();
+  }, listener);
+  actions["remove-pair"].addEventListener("click", removeSelectedPair, listener);
+  savedPartsSearch?.addEventListener("input", () => {
+    filterSavedParts();
+    savedPartsResults.scrollTop = 0;
+    updateSavedPartRows(true);
+  }, listener);
+  savedPartsPanel?.addEventListener("keydown", event => {
+    if (event.key !== "Escape" || savedPartsContent.hidden) return;
+    event.preventDefault();
+    event.stopPropagation();
+    if (pairing) {
+      setPairing(false);
+      pairStart.focus();
+      return;
+    }
+    if (event.target === savedPartsSearch && savedPartsSearch.value) {
+      savedPartsSearch.value = "";
+      filterSavedParts();
+      updateSavedPartRows(true);
+      return;
+    }
+    showSavedParts(false);
+    savedPartsToggle.focus({ preventScroll: true });
+  }, listener);
+  function handleSavedPartClick(event) {
+    const row = event.target.closest("[data-saved-part]");
+    const part = row && savedPartsById.get(row.dataset.savedPart);
+    if (!part) return;
+    if (pairing) {
+      if (event.type === "click" && event.detail <= 1) pickPairPart(part);
+      return;
+    }
+    if (event.type === "dblclick") void onEditSavedPart?.(part);
+    else if (event.detail <= 1) focusSavedPart(part);
+  }
+  savedPartsList?.addEventListener("click", handleSavedPartClick, listener);
+  savedPartsList?.addEventListener("dblclick", handleSavedPartClick, listener);
+  savedPartOpen?.addEventListener("click", () => {
+    if (focusedSavedPart) void onOpenSavedPart?.(focusedSavedPart);
+  }, listener);
+  const shortcutControls = { ...Object.fromEntries(Object.entries(buttons).filter(([, button]) => !button.hidden)),
+    ...Object.fromEntries(["import", "save", "part", "join", "close-outline", "fillet",
     "notch-convert", "notch-depth-all", "undo", "redo", "fit", "reference"]
     .filter(key => !actions[key].hidden).map(key => [key, actions[key]])) };
   const defaultKeys = { select: "V", line: "L", polyline: "P", circle: "C", arc: "A", "arc-three": "Shift+A", spline: "S", point: "Q",
@@ -5400,7 +6624,7 @@ export function mountCadEditor(container, { document: draft, onBack, onSaveDocum
     const file = fields.file.files[0];
     fields.file.value = "";
     if (!file) return;
-    if (current.entities.length && !await confirmAction({
+    if ((current.entities.length || current.cadAnnotations?.length) && !await confirmAction({
       title: "Заменить чертёж?", message: "Импорт заменит геометрию текущего чертежа.",
       confirmLabel: "Заменить", cancelLabel: "Отмена", signal: lifecycle.signal,
     })) return;
@@ -5416,7 +6640,7 @@ export function mountCadEditor(container, { document: draft, onBack, onSaveDocum
       const { entities, warnings = [], diagnostics = [], diagnosticIds = [], repairSummary } = imported;
       fields.name.value = imported.name || file.name.replace(/\.[^.]+$/, "");
       choose("select");
-      commit(entities, { warnings, ids: [], nextMeasurements: [] });
+      commit(entities, { warnings, ids: [], nextMeasurements: [], nextAnnotations: [] });
       fit();
       views.warnings.open = !views.warnings.hidden;
       const summary = [`Импортировано объектов: ${entities.length}`, repairSummary].filter(Boolean).join(". ");
@@ -5515,8 +6739,10 @@ export function mountCadEditor(container, { document: draft, onBack, onSaveDocum
     canvas.addEventListener(type, action, listener);
   }
   canvas.addEventListener("dblclick", event => {
-    if (tool !== "select" || running || gesture || offsetPreview || notchPreview || event.shiftKey || event.altKey) return;
+    if (pairing || tool !== "select" || running || gesture || offsetPreview || notchPreview || event.shiftKey || event.altKey) return;
     const point = screenEvent(event);
+    const annotation = annotationAt(point);
+    if (annotation) { editAnnotation(annotation); return; }
     if (measurementAt(point)) return;
     const item = hit(world(point), inActiveGroup);
     const group = item && groupAt(item.entity);
@@ -5527,15 +6753,19 @@ export function mountCadEditor(container, { document: draft, onBack, onSaveDocum
   canvas.addEventListener("pointerleave", () => {
     flushPointerMove();
     cursor = null;
+    clearPairHover();
     lastPointer = null;
     hover = null;
+    hoverAnnotation = null;
+    canvas.classList.remove("is-annotation-hover");
+    leaderHover = null;
     mirrorEdge = null;
     clearSnapGuides();
     draw();
   }, listener);
   canvas.addEventListener("contextmenu", event => {
     event.preventDefault();
-    openContextMenu(screenEvent(event));
+    if (!savingPairs && !annotationDraft) openContextMenu(screenEvent(event));
   }, listener);
   contextMenu.addEventListener("contextmenu", event => event.preventDefault(), listener);
   contextMenu.addEventListener("focusout", event => {
@@ -5561,6 +6791,7 @@ export function mountCadEditor(container, { document: draft, onBack, onSaveDocum
   canvas.addEventListener("wheel", event => {
     event.preventDefault();
     if (gesture) return;
+    stopSavedPartFocus();
     closeContextMenu();
     flushPointerMove();
     const at = screenEvent(event);
@@ -5597,6 +6828,7 @@ export function mountCadEditor(container, { document: draft, onBack, onSaveDocum
     lastPointer = shiftGuide = null;
   }, listener);
   canvas.addEventListener("keydown", event => {
+    if (pairing) return;
     if (event.key === "ContextMenu" || event.key === "F10" && event.shiftKey) {
       event.preventDefault();
       event.stopPropagation();
@@ -5616,10 +6848,10 @@ export function mountCadEditor(container, { document: draft, onBack, onSaveDocum
     if (event.key === "Alt") redrawOrthogonal(event.shiftKey, false);
   }, listener);
   root.addEventListener("keydown", event => {
-    if (patternWorkspace?.isVisible() || event.defaultPrevented || event.altKey || event.isComposing || !(event.ctrlKey || event.metaKey)
+    if (pairing || patternWorkspace?.isVisible() || event.defaultPrevented || event.altKey || event.isComposing || !(event.ctrlKey || event.metaKey)
         || root.querySelector("dialog[open]") || !container.getClientRects().length) return;
     const target = event.target;
-    if (target !== root.body && !container.contains(target)) return;
+    if (!container.contains(target)) return;
     if (target.closest?.("input, textarea, select, [role=textbox]") || target.isContentEditable) return;
     const key = /^Key[CVYZ]$/.test(event.code) ? event.code.at(-1).toLowerCase() : event.key.toLowerCase();
     if (!event.shiftKey && (key === "c" || key === "v")) {
@@ -5635,6 +6867,7 @@ export function mountCadEditor(container, { document: draft, onBack, onSaveDocum
     else undo(previous, future);
   }, { ...listener, capture: true });
   container.addEventListener("keydown", event => {
+    if (pairing) return;
     if (event.target !== canvas || event.defaultPrevented) return;
     if (event.key !== "Shift") flushPointerMove();
     const key = event.key.toLowerCase();
@@ -5672,6 +6905,22 @@ export function mountCadEditor(container, { document: draft, onBack, onSaveDocum
   container.addEventListener("keydown", event => {
     if (patternWorkspace?.isVisible()) return;
     const key = event.key.toLowerCase();
+    if (pairing) {
+      if (key === "escape") {
+        event.preventDefault();
+        event.stopPropagation();
+        setPairing(false);
+        pairStart.focus();
+      } else if (key === "delete" && event.target === canvas && selectedPairArrow) {
+        event.preventDefault();
+        event.stopPropagation();
+        if (!event.repeat) removeSelectedPair();
+      } else if (event.target === canvas && event.code === "Space") {
+        event.preventDefault();
+        spacePressed = true;
+      }
+      return;
+    }
     if (key === "escape") {
       event.preventDefault();
       event.stopPropagation();
@@ -5716,10 +6965,44 @@ export function mountCadEditor(container, { document: draft, onBack, onSaveDocum
     if (canvas.height !== backingHeight) canvas.height = backingHeight;
     if (fitOnSize) {
       fitOnSize = false;
+      if (useStampSizingFallback) sizeStampComments();
       fit();
     } else draw();
   });
   observer.observe(canvas);
+  if (annotationEnabled) {
+    annotationForm.addEventListener("submit", event => {
+      event.preventDefault();
+      if (!annotationDraft) return;
+      const text = fields.annotation.value.trim();
+      if (!text) {
+        fields.annotation.setCustomValidity("Введите текст.");
+        fields.annotation.reportValidity();
+        return;
+      }
+      const annotation = { ...annotationDraft, text };
+      closeAnnotationEditor();
+      changeAnnotation(annotation);
+    }, listener);
+    fields.annotation.addEventListener("input", () => fields.annotation.setCustomValidity(""), listener);
+    annotationEditor.addEventListener("keydown", event => {
+      event.stopPropagation();
+      if (event.key === "Escape") {
+        event.preventDefault();
+        closeAnnotationEditor();
+      } else if (event.key === "Enter" && (event.ctrlKey || event.metaKey) && !event.isComposing) {
+        event.preventDefault();
+        annotationForm.requestSubmit();
+      }
+    }, listener);
+    window.addEventListener("beforeprint", () => { printing = true; draw(); }, listener);
+    window.addEventListener("afterprint", () => { printing = false; draw(); }, listener);
+    void root.fonts?.load('14px "OpenGost Type B"').then(() => {
+      if (lifecycle.signal.aborted) return;
+      if (useStampSizingFallback) sizeStampComments();
+      draw();
+    }, () => {});
+  }
   if (sketchupDesign) {
     const header = container.querySelector(".cad-actions");
     const work = container.querySelector(".cad-work");
@@ -5780,6 +7063,7 @@ export function mountCadEditor(container, { document: draft, onBack, onSaveDocum
         });
       }
       closeContextMenu();
+      stopSavedPartFocus();
       work.hidden = footer.hidden = true;
       actions.import.hidden = actions.part.hidden = true;
       workspace.hidden = false;
@@ -5811,14 +7095,20 @@ export function mountCadEditor(container, { document: draft, onBack, onSaveDocum
   updateSnapButton();
   updateWarnings(current.warnings);
   update();
+  if (mainDrawing) setSavedParts(savedParts);
   canvas.focus({ preventScroll: true });
   if (sketchupDesign && model3d && (model3d.state?.panels?.length || Object.keys(model3d.state?.cadLinks || {}).length)) {
     void requestCadProjection();
   }
   return {
-    hasUnsavedChanges: () => saved !== current || savedName !== fields.name.value.trim() || model3d !== savedModel3d || legendChanged(),
-    isBusy: () => running || Boolean(offsetPreview?.applying) || Boolean(patternWorkspace?.busy()),
+    setSavedParts,
+    setPartPairs,
+    hasUnsavedChanges: () => saved !== current || savedName !== fields.name.value.trim() || model3d !== savedModel3d
+      || (mainDrawing && savedDrawingDeveloper !== fields["drawing-developer"].value.trim())
+      || legendChanged() || Boolean(annotationDraft && fields.annotation.value.trim() !== annotationDraft.text),
+    isBusy: () => running || savingPairs || Boolean(offsetPreview?.applying) || Boolean(patternWorkspace?.busy()),
     destroy() {
+      stopSavedPartFocus();
       clearPointerMove();
       clearOffset();
       lifecycle.abort();

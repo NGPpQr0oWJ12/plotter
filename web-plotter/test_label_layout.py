@@ -5,9 +5,10 @@ import re
 from tempfile import TemporaryDirectory
 import unittest
 
-from PIL import Image, ImageChops
+from PIL import Image, ImageChops, ImageFont
 
-from label_layout import DPI, defaults, label_context, label_pdf, render_label, store_label_context, validate_template
+from label_layout import (DPI, FONT_PATH, _legacy_part_template, _paired_parts_text, defaults, editable_template,
+                          label_context, label_pdf, render_label, store_label_context, validate_template)
 from production_store import ProductionStore
 
 
@@ -56,8 +57,10 @@ class LabelLayoutTests(unittest.TestCase):
                  path(outline, partNumber=4, partDisplayNumber="5/1", partName="Перед", partAngle=180),
                  path(hole, partNumber=4, partAngle=180), path(outline, partNumber=5, partDisplayNumber="5/2"),
                  path(outline), path([[1, 2], [1, 3]], closed=False, notch=True)]
+        pairs = [{"id": "peer", "name": "Карман", "locations": [{"fabric": "Подкладка", "number": "9"}]}]
         record = {"cutRevision": 7, "name": "Велюр", "order": {"number": "DEMO-042", "designation": "Диван"},
-                  "workspace": {"paths": paths, "excluded": [0], "optimization": {"napReversed": True}}}
+                  "workspace": {"paths": paths, "excluded": [0], "optimization": {"napReversed": True}},
+                  "partPairs": {"4": pairs}}
         registry = {4: {"pattern": {"number": "А", "direction": "nap", "side": "left", "fabricName": "Обивка",
                                     "sewing": [{"name": "Кант", "other": "Б"}]},
                         "partLegend": {"developer": "Разработчик", "date": "11.2026", "comments": "Отметка"}},
@@ -74,6 +77,8 @@ class LabelLayoutTests(unittest.TestCase):
         self.assertEqual((first["developer"], first["date"], first["comment"], first["side"]),
                          ("Разработчик", "11.2026", "Отметка", "Левая"))
         self.assertEqual(first["nap"], {"kind": "nap", "angle": 180})
+        self.assertEqual(first["pairedParts"], pairs)
+        self.assertEqual(context["parts"]["5"]["pairedParts"], [])
         self.assertEqual(context["parts"]["5"]["nap"], {"kind": "nap", "angle": 180})
         self.assertEqual(first["contour"], [path(outline), path(hole)])
 
@@ -124,6 +129,33 @@ class LabelLayoutTests(unittest.TestCase):
         self.assertIsNotNone(ink_bounds(image))
         self.assertIsNotNone(ImageChops.difference(image, another).getbbox())
         self.assertEqual(warnings, [])
+
+    def test_paired_parts_migrate_the_standard_template_and_preserve_custom_templates(self):
+        self.assertEqual(editable_template("part", _legacy_part_template()), defaults()["part"])
+        custom = template("name")
+        self.assertEqual(editable_template("part", custom), custom)
+        self.assertEqual(render_label(custom, {"pairedParts": []})[1], [])
+        _, warnings = render_label(custom, {"pairedParts": [{"name": "Боковина", "outside": True}]})
+        self.assertEqual(warnings, ["Добавьте в шаблон поле «Сшить с»."])
+
+    def test_paired_parts_render_complete_entries_and_count_remainder_on_one_label(self):
+        pairs = [{"name": f"Деталь {number}", "locations": [{"number": str(number), "fabric": "Велюр"}]}
+                 for number in range(1, 8)]
+        font = ImageFont.truetype(str(FONT_PATH), 20)
+        full, fits = _paired_parts_text(pairs[:1], font, 432, 76)
+        self.assertTrue(fits)
+        self.assertEqual(full, "Сшить с: Деталь 1 · №1 Велюр")
+        overflow, fits = _paired_parts_text(pairs, font, 432, 76)
+        self.assertTrue(fits)
+        self.assertEqual(overflow.splitlines(), [full, "Деталь 2 · №2 Велюр", "Ещё 5 — см. карту"])
+        design = defaults()["part"]
+        png, warnings = render_label(design, {"pairedParts": pairs})
+        self.assertEqual(warnings, [])
+        self.assertEqual(image_of(png).size, (464, 320))
+        pdf = label_pdf([(design, {"pairedParts": pairs})])
+        self.assertEqual(len(re.findall(rb"/Type\s*/Page\b", pdf)), 1)
+        _, warnings = render_label(template("pairedParts", w=4, h=1), {"pairedParts": pairs})
+        self.assertEqual(warnings, ["Увеличьте поле «Сшить с», чтобы поместилась ссылка на карту."])
 
     def test_overflow_warns_and_preserves_element_boundary(self):
         design = template("name", x=3, y=4, w=11, h=4, fontMm=3.2)

@@ -3,6 +3,7 @@ import json
 import os
 import re
 import unittest
+from base64 import b64encode
 from contextlib import closing
 from email.message import Message
 from http import HTTPStatus
@@ -16,11 +17,12 @@ from unittest.mock import Mock, patch
 from urllib.error import HTTPError
 
 import ezdxf
+from PIL import Image
 
 from controller import ControllerError
 from cut_journal import CutJournal
-from server import (CutProgress, PlotterServer, RollRun, drawing_key, load_designer_pin, load_registry_trash_pin,
-                    registry_trash_pin_digest)
+from server import (CompanionWorkspace, CutProgress, PlotterServer, RequestError, RollRun, drawing_key, load_designer_pin,
+                    load_registry_trash_pin, registry_trash_pin_digest)
 from workspace import WorkspaceConflict, WorkspaceStore
 
 EXAMPLE_PROFILE = Path(__file__).resolve().parent.parent / "research" / "machine-profile.example.json"
@@ -241,6 +243,229 @@ class ServerFlowTests(unittest.TestCase):
         self.assertTrue(self.request("/api/registry", {**folder, "action": "delete"})["trashedAt"])
         self.assertEqual(self.server.production.registry(moved["id"])["members"], kit["members"])
 
+    def test_order_product_drawing_is_inline_and_proxied_without_embedding_it_in_orders(self):
+        with io.BytesIO() as output:
+            Image.new("RGB", (40, 20), "navy").save(output, "PNG")
+            binary = output.getvalue()
+        image = {"name": "Изделие.png", "contentType": "image/png", "data": b64encode(binary).decode("ascii")}
+        order = self.request("/api/orders", {"action": "save", "number": "Чертёж", "productDrawing": image})
+        self.assertNotIn("data", order["productDrawing"])
+        endpoint = f"/api/order-product-drawing?id={order['id']}"
+        origin = f"http://127.0.0.1:{self.server.server_port}"
+        bridge = CompanionWorkspace(Path(self.directory.name) / "photo-remote", origin)
+        self.assertEqual(bridge.production_request(endpoint, image=True), (binary, "image/png"))
+        with self.assertRaises(RequestError) as denied:
+            bridge.production_request(endpoint + "&published=1", image=True)
+        self.assertEqual(denied.exception.status, HTTPStatus.NOT_FOUND)
+
+        with closing(HTTPConnection("127.0.0.1", self.server.server_port, timeout=5)) as client:
+            client.request("GET", endpoint)
+            response = client.getresponse()
+            self.assertEqual(response.status, HTTPStatus.OK)
+            self.assertEqual(response.getheader("Content-Type"), "image/png")
+            self.assertEqual(response.getheader("Cache-Control"), "no-store")
+            self.assertIsNone(response.getheader("Content-Disposition"))
+            self.assertEqual(response.read(), binary)
+        cleared = self.request("/api/orders", {"action": "update-meta", "id": order["id"], "revision": order["revision"],
+                                               "productDrawing": None})
+        self.assertNotIn("productDrawing", cleared)
+        with self.assertRaises(RequestError) as missing:
+            bridge.production_request(endpoint, image=True)
+        self.assertEqual(missing.exception.status, HTTPStatus.NOT_FOUND)
+
+    def test_style_two_sewing_map_embeds_the_order_product_drawing(self):
+        with io.BytesIO() as output:
+            Image.new("RGB", (40, 20), "navy").save(output, "PNG")
+            image = {"name": "Изделие.png", "contentType": "image/png", "data": b64encode(output.getvalue()).decode("ascii")}
+        order = self.request("/api/orders", {"action": "save", "number": "Фото изделия", "productDrawing": image})
+        part = self.request("/api/registry", {"action": "save", "kind": "part", "name": "Деталь", "entities": [{
+            "id": "outline", "type": "polyline", "layer": "0", "closed": True, "points": [[0, 0], [50, 0], [50, 30], [0, 30]],
+        }]})
+        order = self.request("/api/orders", {"action": "save-cut", "orderId": order["id"], "orderRevision": order["revision"],
+                                             "name": "Ткань", "widthMm": 1500, "members": [{"id": part["id"], "quantity": 1}]})
+
+        def download(query, expected=HTTPStatus.OK):
+            with closing(HTTPConnection("127.0.0.1", self.server.server_port, timeout=5)) as client:
+                client.request("GET", "/api/sewing-map.pdf?" + query)
+                response = client.getresponse()
+                contents = response.read()
+            self.assertEqual(response.status, expected, contents[:1024] if response.status != expected else None)
+            return contents
+
+        whole = f"mode=preview&orderId={order['id']}"
+        cut = f"mode=preview&cutId={order['cutId']}"
+        for query in (whole, cut):
+            pdf = download(query + "&style=2")
+            self.assertTrue(pdf.startswith(b"%PDF-"))
+            self.assertIn(b"/Subtype /Image", pdf)
+        self.assertNotIn(b"/Subtype /Image", download(whole + "&style=1"))
+
+    def test_drawing_parts_api_lists_saved_parts_before_and_after_source_drawing_save(self):
+        draft_key = "c" * 32
+        entities = [{"id": "outline", "layer": "0", "type": "polyline", "closed": True,
+                     "points": [[0, 0], [40, 0], [40, 30], [0, 30]]}]
+        base = {"action": "save", "entities": entities, "sourceDrawingKey": draft_key}
+        part = self.request("/api/registry", {**base, "kind": "part", "name": "Деталь",
+                                             "sourceEntityIds": ["outline"]})
+        self.assertEqual(part["sourceEntityIds"], ["outline"])
+
+        def linked(query):
+            with closing(HTTPConnection("127.0.0.1", self.server.server_port, timeout=5)) as client:
+                client.request("GET", f"/api/registry?mode=drawing-parts&{query}")
+                response = client.getresponse()
+                result = json.loads(response.read())
+                self.assertEqual(response.status, HTTPStatus.OK, result)
+                return result["entries"]
+
+        draft_entries = linked(f"sourceDrawingKey={draft_key}")
+        self.assertEqual([(entry["id"], entry["sourceEntityIds"]) for entry in draft_entries], [(part["id"], ["outline"])])
+        drawing = self.request("/api/registry", {**base, "kind": "drawing", "name": "Исходник"})
+        self.assertEqual(linked(f"id={drawing['id']}"), draft_entries)
+        self.request("/api/registry", {**part, "action": "trash"})
+        self.assertEqual(linked(f"id={drawing['id']}"), [])
+
+    def test_cutting_map_download_requires_current_saved_one_kit_layout(self):
+        contour = {"id": "outline", "layer": "0", "type": "polyline", "closed": True,
+                   "points": [[0, 0], [400, 0], [400, 300], [0, 300]]}
+        part = self.request("/api/registry", {"action": "save", "kind": "part", "name": "Боковина",
+                                             "entities": [contour]})
+        kit = self.request("/api/registry", {"action": "save", "kind": "kit", "name": "Комплект",
+                                            "members": [{"id": part["id"], "quantity": 2}]})
+        endpoint = f"/api/kit-cutting-map.pdf?id={kit['id']}&widthMm=1500"
+
+        def export(url=endpoint):
+            with closing(HTTPConnection("127.0.0.1", self.server.server_port, timeout=5)) as client:
+                client.request("GET", url)
+                response = client.getresponse()
+                return response.status, response.headers, response.read()
+
+        def store_layout(quantity):
+            layout = self.server.production.kit_layout(kit["id"], 1500, quantity)
+            for path in layout["workspace"]["paths"]:
+                path["points"] = [[x + path["partNumber"] * 450, y + 30] for x, y in path["points"]]
+            return self.request("/api/registry", {**layout, "action": "save-kit-layout"})
+
+        self.assertEqual(export()[0], HTTPStatus.CONFLICT)
+        store_layout(2)
+        self.assertEqual(export()[0], HTTPStatus.CONFLICT)
+        first = store_layout(1)
+        status, headers, pdf = export(f"{endpoint}&revision={first['revision']}")
+        self.assertEqual(status, HTTPStatus.OK)
+        self.assertEqual(headers["Content-Type"], "application/pdf")
+        self.assertIn("attachment; filename=kit-cutting-map.pdf", headers["Content-Disposition"])
+        self.assertTrue(pdf.startswith(b"%PDF-"))
+        self.assertEqual(export(endpoint.replace("1500", "1400"))[0], HTTPStatus.CONFLICT)
+        self.assertEqual(export(endpoint + "&quantity=2")[0], HTTPStatus.BAD_REQUEST)
+        second = store_layout(1)
+        self.assertGreater(second["revision"], first["revision"])
+        self.assertEqual(export(f"{endpoint}&revision={first['revision']}")[0], HTTPStatus.CONFLICT)
+
+        self.request("/api/registry", {**part, "action": "save",
+                    "entities": [{**contour, "points": [[0, 0], [420, 0], [420, 300], [0, 300]]}]})
+        self.assertEqual(export()[0], HTTPStatus.CONFLICT)
+
+    def test_private_cad_content_never_reaches_geometry_documents_or_labels(self):
+        from sewing_pdf import render_kit_cutting_pdf, render_sewing_pdf
+
+        private = ("CAD_PRIVATE_NOTE", "STAMP_EMPLOYEE_PRIVATE", "STAMP_DESIGNER_PRIVATE")
+        legend = {"developer": "Разработчик", "comments": "PUBLIC_COMMENT",
+                  "employeeComments": private[1], "designerComments": private[2]}
+        contour = {"id": "outline", "layer": "0", "type": "polyline", "closed": True,
+                   "points": [[0, 0], [400, 0], [400, 300], [0, 300]]}
+        part = self.request("/api/registry", {"action": "save", "kind": "part", "name": "Боковина",
+                                             "entities": [contour], "partLegend": legend, "cadAnnotations": [
+                                                 {"id": "annotation", "kind": "text", "text": private[0], "position": [200, 40]},
+                                             ]})
+        kit = self.request("/api/registry", {"action": "save", "kind": "kit", "name": "Комплект",
+                                             "members": [{"id": part["id"], "quantity": 1}]})
+        layout = self.server.production.kit_layout(kit["id"], 1500, 1)
+        self.request("/api/registry", {**layout, "action": "save-kit-layout"})
+
+        def file_response(path, payload=None):
+            with closing(HTTPConnection("127.0.0.1", self.server.server_port, timeout=5)) as client:
+                if payload is None:
+                    client.request("GET", path)
+                else:
+                    client.request("POST", path, json.dumps(payload).encode(), {"Content-Type": "application/json"})
+                response = client.getresponse()
+                contents = response.read()
+            self.assertEqual(response.status, HTTPStatus.OK)
+            for token in private:
+                self.assertNotIn(token.encode(), contents)
+            return contents
+
+        self.assertIn(b"PUBLIC_COMMENT", file_response(f"/api/part-preview.svg?id={part['id']}"))
+        with (patch("sewing_pdf.render_sewing_pdf", wraps=render_sewing_pdf) as sew,
+              patch("sewing_pdf.render_kit_cutting_pdf", wraps=render_kit_cutting_pdf) as cutting):
+            self.assertTrue(file_response(f"/api/sewing-map.pdf?kitId={kit['id']}").startswith(b"%PDF-"))
+            self.assertTrue(file_response(f"/api/kit-cutting-map.pdf?id={kit['id']}&widthMm=1500").startswith(b"%PDF-"))
+        for renderer in (sew, cutting):
+            sheet, = renderer.call_args.args[1]
+            self.assertEqual(sheet["partLegend"], {field: part["partLegend"][field] for field in ("developer", "date", "comments")})
+            self.assertNotIn("cadAnnotations", sheet)
+
+        paths = self.server.production.collect([{"id": part["id"], "quantity": 1}])["paths"]
+        plan = self.request("/api/cut-plan", {"job": {"paths": paths}, "filename": "cut.dxf"})
+        for token in private:
+            self.assertNotIn(token, json.dumps(plan))
+        dxf = file_response("/api/export", {"job": {"paths": paths}, "filename": "cut.dxf"})
+        entity, = ezdxf.read(io.StringIO(dxf.decode("cp1251"))).modelspace()
+        self.assertEqual(entity.dxftype(), "LWPOLYLINE")
+        order = self.request("/api/orders", {"action": "save", "number": "Тест"})
+        order = self.request("/api/orders", {"action": "save-cut", "orderId": order["id"], "orderRevision": order["revision"],
+                                             "name": "Ткань", "widthMm": 1500, "members": [{"id": part["id"], "quantity": 1}]})
+        self.request("/api/orders", {"action": "publish", "id": order["id"], "revision": order["revision"]})
+        bundle = self.request("/api/label-source", {"cutId": order["cutId"], "mode": "operator"})
+        self.assertEqual(bundle["parts"]["1"]["comment"], "PUBLIC_COMMENT")
+        for token in private:
+            self.assertNotIn(token, json.dumps(bundle))
+
+    def test_part_pair_snapshot_is_shared_by_operator_pdf_and_label_source(self):
+        from sewing_pdf import render_sewing_pdf
+
+        contour = {"id": "outline", "type": "polyline", "layer": "0", "closed": True,
+                   "points": [[0, 0], [60, 0], [60, 40], [0, 40]]}
+        front, side = [self.request("/api/registry", {"action": "save", "kind": "part", "name": title,
+                                                      "entities": [contour]}) for title in ("Перед", "Боковина")]
+        self.request("/api/registry", {"action": "part-pairs", "id": front["id"], "add": [side["id"]]})
+        order = self.request("/api/orders", {"action": "save", "number": "42"})
+        cuts = []
+        for fabric, part in (("Велюр", front), ("Лён", side)):
+            order = self.request("/api/orders", {"action": "save-cut", "orderId": order["id"],
+                                 "orderRevision": order["revision"], "name": fabric, "widthMm": 1380,
+                                 "members": [{"id": part["id"], "quantity": 1}]})
+            cuts.append(order["cutId"])
+        issued = self.request("/api/orders", {"action": "publish", "id": order["id"], "revision": order["revision"]})
+        self.request("/api/registry", {"action": "part-pairs", "id": side["id"], "remove": [front["id"]]})
+
+        def file_response(path, data=None):
+            with closing(HTTPConnection("127.0.0.1", self.server.server_port, timeout=5)) as client:
+                if data is None:
+                    client.request("GET", path)
+                else:
+                    client.request("POST", path, json.dumps(data).encode(), {"Content-Type": "application/json"})
+                response = client.getresponse()
+                contents = response.read()
+            self.assertEqual(response.status, HTTPStatus.OK, contents[:200])
+            return contents
+
+        expected = [{"id": side["id"], "name": side["name"], "locations": [{"fabric": "Лён", "number": "1"}],
+                     "outside": False}]
+        workspace = json.loads(file_response(f"/api/operator-workspace?mode=operator&cutId={cuts[0]}"))
+        self.assertEqual(workspace["partPairs"]["1"], expected)
+        label_request = {"cutId": cuts[0], "mode": "operator"}
+        self.assertEqual(self.request("/api/label-source", label_request)["parts"]["1"]["pairedParts"], expected)
+        with patch("sewing_pdf.render_sewing_pdf", wraps=render_sewing_pdf) as render:
+            file_response(f"/api/sewing-map.pdf?orderId={order['id']}&mode=operator&style=2")
+            sheets = render.call_args.args[1]
+            self.assertEqual(next(sheet for sheet in sheets if sheet["name"] == front["name"])["pairedParts"], expected)
+        label = file_response("/api/labels-pdf", {"cutId": cuts[0], "key": "1"})
+        self.assertEqual(len(re.findall(rb"/Type\s+/Page\b", label)), 1)
+        draft = self.request("/api/orders", {"action": "reopen", "id": order["id"], "revision": issued["revision"]})
+        self.request("/api/orders", {"action": "publish", "id": order["id"], "revision": draft["revision"]})
+        self.assertEqual(self.request("/api/label-source", label_request)["parts"]["1"]["pairedParts"], [])
+        self.controller.operate.assert_not_called()
+
     def test_registry_selection_routes_move_and_trash_multiple_entries(self):
         first, second, destination = [self.request("/api/registry", {"action": "save", "kind": "folder", "name": title})
                                       for title in ("Первая", "Вторая", "Назначение")]
@@ -296,6 +521,33 @@ class ServerFlowTests(unittest.TestCase):
             self.request(endpoint, {"action": "check", "token": token}, HTTPStatus.UNAUTHORIZED)
         folder = self.request("/api/registry", {"action": "save", "kind": "folder", "name": "Реестр"})
         self.assertEqual(folder["name"], "Реестр")
+
+    def test_cad_developer_directory_requires_designer_token_and_accepts_companion_requests(self):
+        endpoint = "/api/cad-developers"
+        pin, _ = fixture_pin_pair()
+        salt = token_bytes(16)
+        self.server.designer_pin_configured = False
+        self.server.registry_trash_pin = (salt, registry_trash_pin_digest(pin, salt))
+        bridge = CompanionWorkspace(Path(self.directory.name) / "remote", f"http://127.0.0.1:{self.server.server_port}")
+        change = {"action": "remember", "name": "Анна"}
+        self.request(endpoint, change, HTTPStatus.UNAUTHORIZED)
+        with self.assertRaises(RequestError) as rejected:
+            bridge.production_request(endpoint)
+        self.assertEqual(rejected.exception.status, HTTPStatus.UNAUTHORIZED)
+        with patch("server.monotonic", return_value=1000):
+            token = self.request("/api/designer-access", {"action": "enter", "pin": pin})["token"]
+            authorization = "Bearer " + token
+            self.assertEqual(bridge.production_request(endpoint, authorization=authorization),
+                             {"names": [], "defaultName": ""})
+            self.assertEqual(bridge.production_request(endpoint, change, authorization=authorization),
+                             {"names": ["Анна"], "defaultName": ""})
+            self.assertEqual(self.request(endpoint, {"action": "set-default", "name": "АННА"},
+                                          headers={"Authorization": authorization}),
+                             {"names": ["Анна"], "defaultName": "Анна"})
+        with patch("server.monotonic", return_value=1000 + 12 * 60 * 60):
+            with self.assertRaises(RequestError) as expired:
+                bridge.production_request(endpoint, authorization=authorization)
+            self.assertEqual(expired.exception.status, HTTPStatus.UNAUTHORIZED)
 
     def test_designer_pin_attempt_limit_expires(self):
         endpoint = "/api/designer-access"
@@ -366,6 +618,17 @@ class ServerFlowTests(unittest.TestCase):
                 headers = {"Content-Type": "application/json"}
                 request("POST", "/api/workspace", HTTPStatus.FORBIDDEN, headers, payload)
                 headers["Origin"] = "http://" + host
+                directory_path = "/api/cad-developers"
+                auth = {"Authorization": "Bearer fixture-token"}
+                directory = {"names": ["Анна"], "defaultName": "Анна"}
+                update = {"action": "set-default", "name": "Анна"}
+                with patch.object(companion.workspace, "production_request", return_value=directory) as fetch:
+                    self.assertEqual(json.loads(request("GET", directory_path, HTTPStatus.OK, auth)), directory)
+                    fetch.assert_called_once_with(directory_path, None, authorization=auth["Authorization"])
+                    fetch.reset_mock()
+                    self.assertEqual(json.loads(request("POST", directory_path, HTTPStatus.OK, {**headers, **auth},
+                                                        json.dumps(update))), directory)
+                    fetch.assert_called_once_with(directory_path, update, authorization=auth["Authorization"])
                 with patch.object(companion.workspace, "write", return_value={"revision": 1, "workspace": drawing()}) as save:
                     request("POST", "/api/workspace", HTTPStatus.OK, headers, payload)
                     save.assert_called_once_with(0, drawing())

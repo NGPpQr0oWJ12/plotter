@@ -5,7 +5,7 @@ const fieldNames = {
   side: "Сторона", seam: "Швы и соединяемые детали", developer: "Разработчик", date: "Дата", comment: "Комментарий",
   nap: "Направление ворса", contour: "Миниатюра контура", image: "Изображение PNG", text: "Свободный текст",
   order: "Номер заказа", ticket: "Номер наряда", product: "Изделие", dimensions: "Габариты детали",
-  material: "Материал", count: "Количество деталей",
+  material: "Материал", count: "Количество деталей", pairedParts: "Сшить с",
 };
 
 function node(tag, className, text) {
@@ -217,7 +217,8 @@ export function createLabelDesigner({ get, post }) {
     }
     properties.append(node("strong", "", fieldNames[item.field]), coords);
     if (!["image", "contour", "nap"].includes(item.field)) {
-      properties.append(field("Шрифт, мм", numberInput(item.fontMm ?? 3, v => { item.fontMm = v; mark(); }, .5, 50)));
+      const minimum = item.field === "pairedParts" ? 2.5 : .5;
+      properties.append(field("Шрифт, мм", numberInput(item.fontMm ?? 3, v => { item.fontMm = v; mark(); }, minimum, 50)));
     }
     if (item.field === "text") {
       const text = node("textarea");
@@ -261,6 +262,7 @@ export function createLabelDesigner({ get, post }) {
     if (t.elements.length >= 40) { status("На бирке можно разместить до 40 элементов.", true); return; }
     const item = { id: makeId(), field: f, x: 0, y: 0,
       w: Math.min(t.widthMm, f === "image" || f === "contour" ? 20 : 35), h: Math.min(t.heightMm, f === "image" || f === "contour" ? 15 : 7) };
+    if (f === "pairedParts") Object.assign(item, { w: Math.min(t.widthMm, 54), h: Math.min(t.heightMm, 9.5), fontMm: 2.5 });
     if (f === "text") item.text = "Текст";
     t.elements.push(item);
     selectItem(item.id);

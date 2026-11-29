@@ -1748,11 +1748,20 @@ def _quick_trim(entities, options):
     if tolerance > 800_001:
         raise CadDesignError("Недопустимый допуск выбора для обрезки.")
     preserve_intersections = _flag(options.get("preserveIntersections", False), "сохранение пересечений")
-    canvas_filter = options.get("canvasFilter", "all")
-    if canvas_filter not in ("all", "guides", "cut", "notches"):
-        raise CadDesignError("Неизвестный фильтр видимости чертежа.")
-    visible = None if canvas_filter == "all" else {entity["id"] for entity in entities
-                                                   if _trim_canvas_category(entity) == canvas_filter}
+    categories = ("guides", "cut", "notches")
+    if "canvasLayers" in options:
+        layers = options["canvasLayers"]
+        if (not isinstance(layers, list) or len(layers) > len(categories) or any(layer not in categories for layer in layers)
+                or len(layers) != len(set(layers))):
+            raise CadDesignError("Неизвестный слой видимости чертежа.")
+    else:
+        canvas_filter = options.get("canvasFilter", "all")
+        if canvas_filter not in ("all", *categories):
+            raise CadDesignError("Неизвестный фильтр видимости чертежа.")
+        layers = categories if canvas_filter == "all" else (canvas_filter,)
+    visible = None if len(layers) == len(categories) else {
+        entity["id"] for entity in entities if _trim_canvas_category(entity) in layers
+    }
 
     scope = _group_path(options["groupPath"]) if "groupPath" in options else None
     by_id = {entity["id"]: entity for entity in entities} if scope is not None else {}
