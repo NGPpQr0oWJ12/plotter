@@ -125,6 +125,25 @@ class QuickTrimTests(unittest.TestCase):
                 self.assertTrue(response["changed"])
                 self.assertEqual(response["entities"], validate_design(expected))
 
+    def test_eraser_respects_independent_geometry_layers_including_none(self):
+        guide = line("guide", [0, 0], [20, 0], reference=True)
+        cut = line("cut", [10, -10], [10, 10])
+        entities = [guide, cut]
+        options = {"stroke": [[4, 0]], "tolerance": 0.25, "preserveIntersections": True}
+        visible = edit_design(entities, "trim-quick", {**options, "canvasLayers": ["guides", "notches"]})
+        self.assertEqual(visible["entities"], [cut])
+        hidden = edit_design(entities, "trim-quick", {**options, "canvasLayers": []})
+        self.assertFalse(hidden["changed"])
+        self.assertEqual(hidden["entities"], entities)
+        combined = edit_design(entities, "trim-quick", {**options, "canvasLayers": ["guides", "cut"]})
+        remainder, untouched = combined["entities"]
+        self.assertEqual(remainder, {**guide, "id": remainder["id"], "start": [10, 0]})
+        self.assertEqual(untouched, cut)
+        self.assertEqual(combined["selectedIds"], [remainder["id"]])
+        for layers in (["cut", "cut"], ["annotations"], "guides", [[]]):
+            with self.subTest(layers=layers), self.assertRaises(CadDesignError):
+                edit_design(entities, "trim-quick", {**options, "canvasLayers": layers})
+
     def test_corner_repair_ignores_hidden_guides_but_protects_attached_notches(self):
         outline = {"id": "outline", "type": "polyline", "layer": "0", "closed": True, "joined": True,
                    "points": [[0, 0], [20.004, 0], [20, -0.005], [20, 20], [0, 20]]}

@@ -1,9 +1,10 @@
-import { mountCadEditor } from "/designer-cad.js";
+import { mountCadEditor, PART_COMMENT_LIMIT } from "/designer-cad.js";
+import { createCadDeveloperDirectory, mountCadDeveloperPicker } from "/cad-developers.js";
 import { confirmAction } from "/confirm-action.js";
 import { createLabelDesigner } from "/labels.js";
 
 const $ = (id) => document.getElementById(id);
-const labels = { folder: "Папка", drawing: "Чертёж", part: "Деталь", kit: "Комплект" };
+const labels = { folder: "Папка", drawing: "Главный чертёж", part: "Деталь", kit: "Комплект" };
 const states = { pending: "Ожидает", active: "В работе", done: "Выполнен" };
 const currentOrderGroups = [["active", "В работе"], ["pending", "Ожидают"], ["draft", "Черновики"]];
 const orderStateRank = { active: 0, pending: 1, draft: 2, done: 3 };
@@ -13,9 +14,10 @@ const kitPartDragType = "application/x-plotter-kit-part";
 function registryIcon(kind) {
   const paths = {
     folder: "M3 7a2 2 0 0 1 2-2h5l2 3h7a2 2 0 0 1 2 2v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z",
-    drawing: "M5 3h9l5 5v13H5ZM14 3v6h5m-11 8 3-5 4 5Z",
+    drawing: "M5 2.5h9.5L20 8v13.5H5a1 1 0 0 1-1-1v-17a1 1 0 0 1 1-1ZM14 3v5.5h5.5",
     part: "M4 7l4-3h9l3 4v12H4ZM4 14h3m10 0h3",
     kit: "m12 3 9 5-9 5-9-5Zm-9 9 9 5 9-5M3 16l9 5 9-5",
+    paired: "M10 13a4 4 0 0 0 6 0l3-3a4 4 0 0 0-6-6l-2 2m3 5a4 4 0 0 0-6 0l-3 3a4 4 0 0 0 6 6l2-2",
     chevronDown: "m6 9 6 6 6-6",
     search: "M15.5 10a5.5 5.5 0 1 1-11 0 5.5 5.5 0 0 1 11 0Zm-1.6 3.9 5.6 5.6",
     filter: "M4 6h16l-6 7v5l-4 2v-7Z",
@@ -36,6 +38,7 @@ function registryIcon(kind) {
     calendar: "M4 6h16v15H4ZM8 3v5m8-5v5M4 11h16m-12 4h3",
     material: "M4 18V7a3 3 0 0 1 6 0v11a3 3 0 0 1-6 0Zm6-10h10v13H7m-3-3a3 3 0 0 1 6 0",
     back: "m11 5-7 7 7 7M4 12h16",
+    up: "m5 11 7-7 7 7M12 4v16",
     plus: "M12 5v14M5 12h14",
     more: "M4 12h2m5 0h2m5 0h2",
     orders: "M9 4H6a2 2 0 0 0-2 2v14a1 1 0 0 0 1 1h14a1 1 0 0 0 1-1V6a2 2 0 0 0-2-2h-3M9 3h6v4H9Zm2 8h5m-5 5h5m-8-5h.01M8 16h.01",
@@ -56,6 +59,12 @@ function registryIcon(kind) {
   const path = document.createElementNS(svg.namespaceURI, "path");
   path.setAttribute("d", paths[kind]);
   svg.append(path);
+  if (kind === "drawing") {
+    const outline = document.createElementNS(svg.namespaceURI, "path");
+    outline.setAttribute("d", "M8 17.5v-6h8v6H8Zm0-3h3v3m2-6v2.5h3");
+    outline.setAttribute("fill", "none");
+    svg.append(outline);
+  }
   return svg;
 }
 
@@ -302,6 +311,9 @@ const DESIGNER_ACCESS_KEY = "plotter.designerAccess";
 const REGISTRY_POSITIONS_KEY = "plotter.registry.desktopPositions";
 const REGISTRY_WINDOW_BOUNDS_KEY = "plotter.registry.windowBounds";
 const CAD_PART_FOLDER_KEY = "plotter.registry.cadPartFolder";
+const CAD_DRAWING_FOLDER_KEY = "plotter.registry.cadDrawingFolder";
+const ORDER_DRAWING_MAX_BYTES = 8 * 1024 * 1024;
+const ORDER_DRAWING_TYPES = ["image/png", "image/jpeg"];
 const designerWorkspaceName = "Рабочая область конструктора";
 const registryWindowEdges = ["n", "ne", "e", "se", "s", "sw", "w", "nw"];
 const registryTrash = { id: "registry-trash", name: "Корзина", icon: "trash", kind: "trash" };
@@ -312,7 +324,7 @@ const pinnedShortcuts = [ordersShortcut, labelsShortcut, registryCad];
 const desktopShortcuts = [...pinnedShortcuts, registryTrash];
 const findShortcut = id => desktopShortcuts.find(shortcut => shortcut.id === id);
 const folderFilterOptions = [["", "Все записи"], ["folder", "Папки"], ["part", "Детали"],
-  ["drawing", "Чертежи"], ["kit", "Комплекты"]];
+  ["drawing", "Главные чертежи"], ["kit", "Комплекты"]];
 const desktopClockFormat = new Intl.DateTimeFormat("ru-RU", { hour: "2-digit", minute: "2-digit" });
 const folderColors = {
   yellow: ["Жёлтый", "#ffda80", "#94601f"],
@@ -401,6 +413,7 @@ export function mountWorkplaces({ request, navigateLayout, addRegisteredParts, f
   let entries = [];
   let sketchupDesign = false;
   let entriesById = new Map();
+  let registryPairNumbers = new Map();
   let registryTrashFilled = null;
   let trashRead = 0;
   const registryPositions = storedRegistryPositions(REGISTRY_POSITIONS_KEY, 2);
@@ -414,9 +427,13 @@ export function mountWorkplaces({ request, navigateLayout, addRegisteredParts, f
   let designerOrderView = "orders";
   let labelDesigner = null;
   let layoutCad = null;
-  const cadInstances = () => [layoutCad, registryWindows.get(registryCad.id)?.cadEditor?.instance].filter(Boolean);
-  let cadPartFolder;
-  try { cadPartFolder = localStorage.getItem(CAD_PART_FOLDER_KEY); }
+  let cadDeveloperDirectory = null;
+  const cadInstances = () => [layoutCad, ...Array.from(registryWindows.values(), model => model.cadEditor?.instance)].filter(Boolean);
+  let cadPartFolder, cadDrawingFolder;
+  try {
+    cadPartFolder = localStorage.getItem(CAD_PART_FOLDER_KEY);
+    cadDrawingFolder = localStorage.getItem(CAD_DRAWING_FOLDER_KEY);
+  }
   catch { /* The current editor can remember the folder without browser storage. */ }
   let selectedOrder = null;
   const orderList = { query: "", filter: "", page: 1 };
@@ -435,6 +452,7 @@ export function mountWorkplaces({ request, navigateLayout, addRegisteredParts, f
   const get = (url, params = {}) => request(`${url}?${new URLSearchParams(params)}`);
   const find = (id) => entriesById.get(id);
   const folders = () => entries.filter(entry => entry.kind === "folder");
+  const registryWindowEntry = (id, model) => model.cadEntry ?? findShortcut(id) ?? find(id);
 
   function trailOf(entry) {
     const trail = [];
@@ -450,8 +468,157 @@ export function mountWorkplaces({ request, navigateLayout, addRegisteredParts, f
     return entry ? trailOf(entry).map(item => item.name).join(" / ") : designerWorkspaceName;
   }
 
+  function pairedParts(entry) {
+    return (entry?.pairedPartIds ?? []).map(find).filter(part => part?.kind === "part");
+  }
+
+  function registryPairKey(firstId, secondId) {
+    return firstId < secondId ? `${firstId}:${secondId}` : `${secondId}:${firstId}`;
+  }
+
+  function numberRegistryPairs() {
+    const keys = new Set();
+    for (const entry of entries) {
+      if (entry.kind !== "part") continue;
+      for (const partner of pairedParts(entry)) keys.add(registryPairKey(entry.id, partner.id));
+    }
+    return new Map([...keys].sort().map((key, index) => [key, index + 1]));
+  }
+
+  async function changePartPairs(id, add, remove = []) {
+    if (add.length || remove.length) await post("/api/registry", { action: "part-pairs", id, add, remove });
+    await refreshRegistry();
+  }
+
   function folderSelect(value) {
     return select([["", designerWorkspaceName], ...folders().map(folder => [folder.id, pathOf(folder)])], value);
+  }
+
+  function chooseRegistryFolder(start, title, selectFolder) {
+    let current = find(start)?.kind === "folder" ? start : null;
+    let selected;
+    const history = [];
+    const dialog = el("dialog", "", "plotter-dialog workplace-dialog registry-folder-picker");
+    const heading = el("h2", title);
+    heading.id = "registry-folder-picker-title";
+    dialog.setAttribute("aria-labelledby", heading.id);
+    const address = input("text", "", { autoComplete: "off", spellcheck: false, autofocus: true });
+    const addressField = field("Путь к папке", address);
+    addressField.classList.add("registry-folder-picker-path");
+    const back = button("Назад", () => show(history.pop()), { icon: "back", iconOnly: true });
+    const up = button("На уровень выше", () => open(find(current)?.parent ?? null), { icon: "up", iconOnly: true });
+    const navigation = el("div", back, "registry-folder-picker-navigation");
+    navigation.append(up, addressField);
+    const list = el("div", "", "registry-folder-picker-list");
+    list.setAttribute("role", "group");
+    list.setAttribute("aria-label", "Папки");
+    const error = el("p", "", "registry-folder-picker-error workplace-dialog-error");
+    error.setAttribute("role", "alert");
+    const body = el("div", navigation, "drawing-dialog-body workplace-dialog-body");
+    body.append(list, error);
+
+    function show(id) {
+      current = id;
+      selected = undefined;
+      address.value = pathOf(find(current));
+      back.disabled = history.length === 0;
+      up.disabled = current === null;
+      error.textContent = "";
+      list.replaceChildren();
+      const children = folders().filter(folder => folder.parent === current)
+        .sort((a, b) => registryNameOrder.compare(a.name, b.name));
+      for (const folder of children) {
+        const row = button(folder.name, () => {
+          selected = folder.id;
+          address.value = pathOf(find(current));
+          error.textContent = "";
+          list.querySelector('[aria-pressed="true"]')?.setAttribute("aria-pressed", "false");
+          row.setAttribute("aria-pressed", "true");
+        }, { icon: "folder" });
+        row.classList.add("registry-folder-picker-folder");
+        applyFolderColor(row, folder.color);
+        row.setAttribute("aria-pressed", "false");
+        row.ondblclick = () => { open(folder.id); address.focus(); };
+        row.onkeydown = event => {
+          if (event.key !== "Enter") return;
+          event.preventDefault();
+          open(folder.id);
+          address.focus();
+        };
+        list.append(row);
+      }
+      if (!children.length) list.append(el("p", "В этой папке нет вложенных папок.", "registry-folder-picker-empty"));
+    }
+
+    function open(id) {
+      if (id !== current) history.push(current);
+      show(id);
+    }
+
+    function readAddress() {
+      if (address.value === pathOf(find(current))) return current;
+      const normalize = value => value.trim().replace(/\s*[/\\]\s*/g, "/").replace(/^\/+|\/+$/g, "").toLocaleLowerCase("ru-RU");
+      const root = normalize(designerWorkspaceName);
+      const value = normalize(address.value);
+      if (!value || value === root) return null;
+      const relative = value.startsWith(`${root}/`) ? value.slice(root.length + 1) : value;
+      const candidates = folders().filter(folder => normalize(pathOf(folder)) === relative);
+      if (candidates.length === 1) return candidates[0].id;
+      error.textContent = candidates.length ? "Этот путь совпадает с несколькими папками. Выберите нужную из списка."
+        : "Папка по указанному пути не найдена.";
+    }
+
+    address.oninput = () => {
+      selected = undefined;
+      list.querySelector('[aria-pressed="true"]')?.setAttribute("aria-pressed", "false");
+      error.textContent = "";
+    };
+    address.onkeydown = event => {
+      if (event.key !== "Enter" || event.isComposing) return;
+      event.preventDefault();
+      const id = readAddress();
+      if (id !== undefined) open(id);
+    };
+
+    const confirm = el("button", "Выбрать папку", "button primary");
+    confirm.type = "submit";
+    const footer = el("footer", button("Отмена", () => dialog.close()), "dialog-actions");
+    footer.append(confirm);
+    const form = el("form", body, "registry-folder-picker-form");
+    form.append(footer);
+    form.onsubmit = event => {
+      event.preventDefault();
+      const id = selected ?? readAddress();
+      if (id === undefined) { address.focus(); return; }
+      dialog.close();
+      selectFolder(id);
+    };
+    dialog.append(el("header", heading, "drawing-dialog-heading"), form);
+    dialog.addEventListener("close", () => dialog.remove(), { once: true });
+    show(current);
+    document.body.append(dialog);
+    dialog.showModal();
+  }
+
+  function registryFolderField(label, trigger, title, onChange) {
+    const display = input("text", "", { readOnly: true });
+    display.setAttribute("aria-label", label);
+    let folder;
+    const browse = button(trigger, () => chooseRegistryFolder(folder, title, id => {
+      showFolder(id);
+      onChange(id);
+    }), { icon: "open" });
+    browse.setAttribute("aria-haspopup", "dialog");
+    const row = el("div", display, "registry-folder-picker-field");
+    row.append(browse);
+    const section = el("div", el("span", label), "workplace-field");
+    section.append(row);
+    function showFolder(id) {
+      folder = id;
+      display.value = pathOf(find(id));
+      display.title = display.value;
+    }
+    return { section, showFolder };
   }
 
   async function readRegistryTrash() {
@@ -466,10 +633,12 @@ export function mountWorkplaces({ request, navigateLayout, addRegisteredParts, f
     entries = registry.entries;
     sketchupDesign = registry.sketchupDesign === true;
     entriesById = new Map(entries.map(entry => [entry.id, entry]));
+    registryPairNumbers = numberRegistryPairs();
     for (const id of registrySelection) if (!find(id)) registrySelection.delete(id);
-    for (const id of registryWindows.keys()) {
-      const kind = find(id)?.kind;
-      if (!findShortcut(id) && kind !== "folder" && kind !== "kit") registryWindows.delete(id);
+    for (const [id, model] of registryWindows) {
+      const entry = registryWindowEntry(id, model);
+      if (!entry) registryWindows.delete(id);
+      else model.cadEditor?.refreshPairData?.();
     }
   }
 
@@ -500,7 +669,7 @@ export function mountWorkplaces({ request, navigateLayout, addRegisteredParts, f
     };
   }
 
-  function formDialog(title, content, submit, save, { lockWhileSaving = false } = {}) {
+  function formDialog(title, content, submit, save, { lockWhileSaving = false, secondarySubmit } = {}) {
     const heading = el("h2", title);
     heading.id = "workplace-dialog-title";
     const header = el("header", heading, "drawing-dialog-heading");
@@ -514,23 +683,31 @@ export function mountWorkplaces({ request, navigateLayout, addRegisteredParts, f
     const action = el("button", submit, "button primary");
     action.type = "submit";
     footer.append(action);
+    const secondary = secondarySubmit && el("button", secondarySubmit.title, "button");
+    if (secondary) {
+      secondary.type = "submit";
+      footer.append(secondary);
+    }
     form.append(body, footer);
     form.onsubmit = async (event) => {
       event.preventDefault();
       if (action.disabled) return;
       error.textContent = "";
       action.disabled = true;
+      if (secondary) secondary.disabled = true;
       const preventCancel = event => event.preventDefault();
       if (lockWhileSaving) {
         cancel.disabled = true;
         modal.addEventListener("cancel", preventCancel);
       }
       try {
-        await save();
+        const submitAction = secondary && event.submitter === secondary ? secondarySubmit.save : save;
+        await submitAction();
         if (modal.contains(form)) modal.close("saved");
       } catch (failure) { error.textContent = failure.message; }
       finally {
         action.disabled = false;
+        if (secondary) secondary.disabled = false;
         if (lockWhileSaving) {
           cancel.disabled = false;
           modal.removeEventListener("cancel", preventCancel);
@@ -572,9 +749,16 @@ export function mountWorkplaces({ request, navigateLayout, addRegisteredParts, f
     const missingEntries = new Map();
     let dragging = null;
     const directory = kitMode ? null : folderSelect(null);
+    let catalogFolder = folder;
+    let lastEntries = entries;
+    const location = kitMode ? registryFolderField("Папка с деталями", "Открыть путь", "Открыть папку с деталями", id => {
+      catalogFolder = id;
+      drawMatches();
+    }) : null;
     if (directory) directory.options[0].textContent = "Все папки";
-    const inFolder = (entry) => kitMode ? entry.parent === folder
+    const inFolder = (entry) => kitMode ? entry.parent === catalogFolder
       : !directory.value || trailOf(find(entry.parent)).some(parent => parent.id === directory.value);
+    const activeChoices = () => Array.from(chosen).filter(([id]) => !kitMode || find(id)?.kind === "part");
     function itemText(entry) {
       const text = el("span", el("strong", entry.name), cards ? "registry-node-text" : "");
       const path = pathOf(find(entry.parent));
@@ -584,6 +768,13 @@ export function mountWorkplaces({ request, navigateLayout, addRegisteredParts, f
         text.append(meta);
       } else if (!kitMode || entry.parent !== folder) {
         text.append(el("small", cards ? path : `${labels[entry.kind]} · ${path}`));
+      }
+      if (kitMode && chosen.has(entry.id)) {
+        const partners = pairedParts(entry);
+        const inKit = partners.filter(part => chosen.has(part.id));
+        const outside = partners.filter(part => !chosen.has(part.id));
+        if (inKit.length) text.append(el("small", `Парные детали: ${inKit.map(part => part.name).join(", ")}`, "registry-kit-pairs"));
+        if (outside.length) text.append(el("small", `Парные детали вне комплекта: ${outside.map(part => part.name).join(", ")}`, "registry-kit-pairs"));
       }
       return text;
     }
@@ -699,11 +890,12 @@ export function mountWorkplaces({ request, navigateLayout, addRegisteredParts, f
     }
 
     function drawChosen() {
-      count.textContent = `Выбрано: ${chosen.size}`;
+      const items = activeChoices();
+      count.textContent = `Выбрано: ${items.length}`;
       if (!cards) return;
       quantities.clear();
       selected.replaceChildren();
-      for (const [id, quantity] of chosen) {
+      for (const [id, quantity] of items) {
         const entry = chosenEntry(id);
         const row = kitNode(entry, false);
         const amount = amountInput(entry, quantity);
@@ -764,7 +956,14 @@ export function mountWorkplaces({ request, navigateLayout, addRegisteredParts, f
       directory.onchange = drawMatches;
       browser.append(field("Фильтр по папке", directory));
     }
-    browser.append(field(kitMode ? "Поиск по названию" : "Поиск по реестру", search), results);
+    const searchField = field(kitMode ? "Поиск по названию" : "Поиск по реестру", search);
+    let toolbar = null;
+    if (location) {
+      location.showFolder(catalogFolder);
+      toolbar = el("div", location.section, "registry-kit-toolbar");
+      toolbar.append(searchField);
+    } else browser.append(searchField);
+    browser.append(results);
     section.append(browser);
     if (cards) {
       composition.setAttribute("aria-label", compositionLabel);
@@ -779,20 +978,40 @@ export function mountWorkplaces({ request, navigateLayout, addRegisteredParts, f
     drawChosen();
     return {
       section,
-      values: () => Array.from(chosen, ([id, quantity]) => ({ id, quantity })),
-      refresh: drawMatches,
+      toolbar,
+      values: () => activeChoices().map(([id, quantity]) => ({ id, quantity })),
+      refresh: () => {
+        if (location) {
+          if (catalogFolder !== null && find(catalogFolder)?.kind !== "folder") catalogFolder = null;
+          location.showFolder(catalogFolder);
+          if (lastEntries !== entries) drawChosen();
+          lastEntries = entries;
+        }
+        drawMatches();
+      },
     };
   }
 
   function createKitDialog(parentId) {
     const name = input("text", "", { required: true, maxLength: 255 });
     const picker = itemPicker(["part"], [], { mode: "kit", folder: parentId });
-    const fields = el("div", field("Название", name), "workplace-form-grid");
+    picker.toolbar.classList.add("registry-kit-toolbar-create");
+    picker.toolbar.prepend(field("Название", name));
+    const fields = el("div", picker.toolbar, "workplace-form-grid");
     fields.append(picker.section);
+    let savedKit;
+    async function saveKit() {
+      savedKit = await post("/api/registry", { action: "save", kind: "kit", name: name.value, parent: parentId,
+        members: picker.values(), ...(savedKit ? { id: savedKit.id, revision: savedKit.revision } : {}) });
+    }
     formDialog(labels.kit, fields, "Сохранить", async () => {
-      await post("/api/registry", { action: "save", kind: "kit", name: name.value, parent: parentId, members: picker.values() });
+      await saveKit();
       await render();
-    });
+    }, { lockWhileSaving: true, secondarySubmit: { title: "Раскладка комплекта", async save() {
+      if (!picker.values().length) throw new Error("Добавьте детали в комплект перед раскладкой.");
+      await saveKit();
+      await openKitLayout(savedKit.id);
+    } } });
   }
 
   function renameRegistryEntry(entry) {
@@ -816,35 +1035,15 @@ export function mountWorkplaces({ request, navigateLayout, addRegisteredParts, f
     focusWorkplaceHeading();
   }
 
-  async function kitLayoutDialog(entry) {
-    const kit = await get("/api/registry", { id: entry.id });
-    const layouts = kit.layouts ?? [];
-    const previous = layouts.find(layout => layout.valid && layout.quantity === 1)
-      ?? layouts.find(layout => layout.valid) ?? layouts[0];
+  async function openKitLayout(id, widthMm) {
+    const kit = await get("/api/registry", { id });
+    if (!kit.members.length) throw new Error("Добавьте детали в комплект перед раскладкой.");
     const { defaultWidthMm, maxWidthMm } = layoutWidths?.() ?? {};
-    const width = input("number", previous?.widthMm ?? defaultWidthMm ?? "", {
-      min: 1, max: maxWidthMm ?? "", step: "any", required: true,
-    });
-    const quantity = input("number", previous?.quantity ?? 1, { min: 1, max: 50000, required: true });
-    const content = el("div", el("p", kit.name, "workplace-form-note"), "workplace-form-grid");
-    if (layouts.length > 1) {
-      const saved = select([["", "Выбрать раскладку"], ...layouts.map((layout, index) => [index,
-        `${layout.widthMm} мм · ${layout.quantity} компл.${layout.valid ? "" : " · состав изменён"}`])], layouts.indexOf(previous));
-      saved.onchange = () => {
-        if (!saved.value) return;
-        const layout = layouts[Number(saved.value)];
-        width.value = layout.widthMm;
-        quantity.value = layout.quantity;
-      };
-      width.oninput = quantity.oninput = () => {
-        const match = layouts.findIndex(layout => layout.widthMm === width.valueAsNumber && layout.quantity === quantity.valueAsNumber);
-        saved.value = match >= 0 ? String(match) : "";
-      };
-      content.append(field("Сохранённые раскладки", saved));
-    }
-    content.append(field("Рабочая ширина ткани, мм", width), field("Количество комплектов", quantity));
-    formDialog("Раскладка комплекта", content, "Открыть раскладку", () => showLayout({ kitId: kit.id, name: kit.name, mode: "kit",
-      widthMm: width.valueAsNumber, quantity: quantity.valueAsNumber }));
+    const layouts = (kit.layouts ?? []).filter(layout => layout.quantity === 1 && (!maxWidthMm || layout.widthMm <= maxWidthMm));
+    const previous = layouts.find(layout => layout.valid) ?? layouts[0];
+    return showLayout({ kitId: kit.id, name: kit.name, mode: "kit", quantity: 1,
+      widthMm: widthMm ?? previous?.widthMm ?? defaultWidthMm,
+      savedWidths: layouts.map(layout => layout.widthMm) });
   }
 
   async function kitCompositionDialog(id) {
@@ -882,7 +1081,7 @@ export function mountWorkplaces({ request, navigateLayout, addRegisteredParts, f
         const data = await response.json().catch(() => null);
         throw new Error(data?.error || "Не удалось восстановить резервную копию реестра.");
       }
-      for (const id of registryWindows.keys()) if (!findShortcut(id)?.app) registryWindows.delete(id);
+      for (const [id, model] of registryWindows) if (!registryWindowEntry(id, model)?.app) registryWindows.delete(id);
       registrySelection.clear();
       registryClipboard = null;
       await render();
@@ -978,6 +1177,13 @@ export function mountWorkplaces({ request, navigateLayout, addRegisteredParts, f
     selectionCount.setAttribute("role", "status");
     selectionCount.hidden = true;
     const stage = el("div", "", "registry-desktop-stage");
+    const wallpaper = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+    wallpaper.classList.add("registry-desktop-wallpaper");
+    wallpaper.setAttribute("viewBox", "0 0 900 176");
+    wallpaper.setAttribute("aria-hidden", "true");
+    const logo = document.createElementNS(wallpaper.namespaceURI, "use");
+    logo.setAttribute("href", "#logo-la-rocca");
+    wallpaper.append(logo);
     const icons = el("div", "", "registry-desktop-items");
     const surface = el("div", icons, "registry-desktop-surface");
     surface.tabIndex = 0;
@@ -1024,7 +1230,7 @@ export function mountWorkplaces({ request, navigateLayout, addRegisteredParts, f
     }, { icon: "layout", iconOnly: true });
     desktopButton.classList.add("registry-task-button");
     taskbar.append(start, desktopButton, pinnedApps, openWindows, selectionCount, dateTime);
-    stage.append(surface, marquee, menu);
+    stage.append(wallpaper, surface, marquee, menu);
     desktop.append(stage, taskbar);
     panel.append(desktop);
 
@@ -1040,10 +1246,15 @@ export function mountWorkplaces({ request, navigateLayout, addRegisteredParts, f
     let keyboardFolder;
     let desktopCells = new Map();
     let measuredWidth = -1;
+    let highlightedPair = null;
+    let pairing = null;
+    stage.append(pairingControls(null));
     const columnCount = () => Math.max(1, Math.floor((surface.clientWidth - 2 * desktopInset) / iconWidth));
     const clamp = (value, maximum) => Math.max(0, Math.min(value, maximum));
     const selectionModifier = event => event.ctrlKey || event.metaKey;
     const isCutEntry = id => Boolean(registryClipboard?.cut && registryClipboard.ids.has(id));
+    const pairHue = number => String((205 + (number - 1) * 137.508) % 360);
+    const highlightedPairNumber = () => registryPairNumbers.get(highlightedPair?.key);
 
     function closeMenu(restoreFocus = false) {
       if (menu.hidden) return;
@@ -1053,18 +1264,103 @@ export function mountWorkplaces({ request, navigateLayout, addRegisteredParts, f
       menuOwner = null;
     }
 
+    function updatePairHighlight(control, number) {
+      const highlighted = number !== undefined && highlightedPair.ids.includes(control.dataset.registryId);
+      control.classList.toggle("is-paired-highlight", highlighted);
+      if (highlighted) control.style.setProperty("--registry-pair-hue", pairHue(number));
+      else control.style.removeProperty("--registry-pair-hue");
+    }
+
     function updateRegistrySelection() {
+      const pairNumber = highlightedPairNumber();
+      if (pairNumber === undefined) highlightedPair = null;
       for (const control of desktop.querySelectorAll(".registry-desktop-icon")) {
-        const selected = control.dataset.shortcutId ? selectedShortcut === control.dataset.shortcutId
-          : registrySelection.has(control.dataset.registryId);
+        const id = control.dataset.registryId;
+        const selected = pairing ? pairing.chosen.has(id)
+          : control.dataset.shortcutId ? selectedShortcut === control.dataset.shortcutId : registrySelection.has(id);
         control.setAttribute("aria-pressed", String(selected));
-        control.classList.toggle("is-cut", isCutEntry(control.dataset.registryId));
+        control.classList.toggle("is-cut", !pairing && isCutEntry(id));
+        updatePairHighlight(control, pairNumber);
       }
-      selectionCount.hidden = registrySelection.size < 2;
+      for (const badge of desktop.querySelectorAll(".registry-pair-badge")) {
+        badge.setAttribute("aria-pressed", String(Number(badge.dataset.pairNumber) === pairNumber));
+      }
+      selectionCount.hidden = Boolean(pairing) || registrySelection.size < 2;
       selectionCount.textContent = selectionCount.hidden ? "" : `Выбрано ${registrySelection.size}`;
+      updatePairingControls();
+    }
+
+    function pairingControls(folderId) {
+      const summary = el("span", "", "registry-pairing-summary");
+      summary.setAttribute("role", "status");
+      const error = el("span", "", "registry-pairing-error");
+      error.setAttribute("role", "alert");
+      const cancel = button("Отмена", endPairing);
+      const ok = button("ОК", confirmPairing, { primary: true });
+      const footer = el("footer", summary, folderId ? "registry-folder-pairing" : "registry-desktop-pairing");
+      footer.dataset.pairingFolder = folderId ?? "";
+      footer.hidden = true;
+      footer.append(error, cancel, ok);
+      return footer;
+    }
+
+    function updatePairingControls() {
+      if (pairing?.folder && !windowNodes.has(pairing.folder)) pairing.folder = null;
+      for (const footer of desktop.querySelectorAll("[data-pairing-folder]")) {
+        const visible = Boolean(pairing && footer.dataset.pairingFolder === (pairing.folder ?? ""));
+        footer.hidden = !visible;
+        footer.closest(".registry-window")?.classList.toggle("has-pairing-footer", visible);
+        if (!visible) continue;
+        const [summary, error, cancel, ok] = footer.children;
+        summary.textContent = `Связать с «${pairing.anchor.name}» · Выбрано ${pairing.chosen.size}`;
+        error.textContent = pairing.error;
+        cancel.disabled = ok.disabled = pairing.saving;
+      }
+    }
+
+    function focusPairingFolder(folder) {
+      if (!pairing || pairing.folder === folder) return;
+      pairing.folder = folder;
+      updatePairingControls();
+    }
+
+    function beginPairing(entry) {
+      const previous = new Set((find(entry.id) ?? entry).pairedPartIds ?? []);
+      pairing = { anchor: entry, folder: entry.parent, previous, chosen: new Set(previous), saving: false, error: "" };
+      highlightedPair = null;
+      desktop.classList.add("is-pairing-parts");
+      drawViews();
+      (registryControl(entry.id) ?? surface).focus({ preventScroll: true });
+    }
+
+    function endPairing() {
+      if (!pairing || pairing.saving) return;
+      const { anchor, folder } = pairing;
+      pairing = null;
+      desktop.classList.remove("is-pairing-parts");
+      drawViews();
+      (registryControl(anchor.id) ?? windowNodes.get(folder) ?? surface).focus({ preventScroll: true });
+    }
+
+    async function confirmPairing() {
+      if (!pairing || pairing.saving) return;
+      const { anchor, previous, chosen } = pairing;
+      pairing.saving = true;
+      pairing.error = "";
+      updatePairingControls();
+      try {
+        await changePartPairs(anchor.id, [...chosen].filter(id => !previous.has(id)), [...previous].filter(id => !chosen.has(id)));
+        pairing.saving = false;
+        if (desktop.isConnected) endPairing();
+      } catch (error) {
+        pairing.saving = false;
+        pairing.error = error.message;
+        updatePairingControls();
+      }
     }
 
     function replaceRegistrySelection(ids, shortcutId = null) {
+      highlightedPair = null;
       registrySelection.clear();
       for (const id of ids) registrySelection.add(id);
       selectedShortcut = shortcutId;
@@ -1081,7 +1377,7 @@ export function mountWorkplaces({ request, navigateLayout, addRegisteredParts, f
     function bindMarquee(node) {
       let gesture = null;
       node.addEventListener("pointerdown", event => {
-        if (event.button !== 0 || !event.isPrimary || event.pointerType === "touch"
+        if (pairing || event.button !== 0 || !event.isPrimary || event.pointerType === "touch"
             || event.target.closest("button, input, select, a, thead")) return;
         const rect = node.getBoundingClientRect();
         if (event.clientX >= rect.left + node.clientWidth || event.clientY >= rect.top + node.clientHeight) return;
@@ -1148,6 +1444,7 @@ export function mountWorkplaces({ request, navigateLayout, addRegisteredParts, f
     }
 
     function openBackgroundMenu(folder, owner, event) {
+      if (pairing) return;
       const actions = [
         ["Создать папку", "folder", () => createFolder(folder)],
         ["Создать комплект", "kit", () => createKitDialog(folder)],
@@ -1236,18 +1533,23 @@ export function mountWorkplaces({ request, navigateLayout, addRegisteredParts, f
       else renameRegistryEntry(entry);
     }
 
-    const openCadWindow = execute(async entry => {
-      const editor = registryWindows.get(registryCad.id)?.cadEditor;
-      if (entry && editor?.document?.id === entry.id) {
-        openRegistryWindow(registryCad);
+    const openCadWindow = execute(async (entry, sourceWindowId) => {
+      const opened = entry && [...registryWindows].find(([, model]) => model.cadEditor?.document?.id === entry.id);
+      if (opened) {
+        const [id, model] = opened;
+        openRegistryWindow(registryWindowEntry(id, model));
+        model.cadEditor.refreshSavedParts?.();
         return;
       }
+      const windowEntry = sourceWindowId ? { ...registryCad, id: `desktop-cad-part-${entry.id}` } : registryCad;
+      const editor = registryWindows.get(windowEntry.id)?.cadEditor;
       if (editor?.instance?.isBusy() || !await confirmLeaveCad([editor?.instance])) return;
       const document = entry ? await get("/api/registry", { id: entry.id }) : null;
-      if (registryWindows.get(registryCad.id)?.cadEditor === editor) editor?.instance?.destroy();
-      openRegistryWindow(registryCad, { cadEditor: { document } });
+      if (registryWindows.get(windowEntry.id)?.cadEditor === editor) editor?.instance?.destroy();
+      openRegistryWindow(windowEntry, { cadEditor: { document },
+        ...(sourceWindowId ? { cadEntry: windowEntry, sourceWindowId } : {}) });
     });
-    const openKitLayout = execute(entry => kitLayoutDialog(entry));
+    const openKitLayoutFromMenu = execute(entry => openKitLayout(entry.id));
     const openSewing = execute(entry => sewingMap(entry));
     const deleteEntry = execute(entry => deleteRegistryEntry(entry));
     const updateFolder = execute(async (entry, changes) => {
@@ -1274,7 +1576,8 @@ export function mountWorkplaces({ request, navigateLayout, addRegisteredParts, f
         return;
       }
       const actions = [["Открыть", "open", () => openEntry(entry)]];
-      if (entry.kind === "part") actions.push(["Быстрый просмотр", "view", () => openPartDrawing(entry)]);
+      if (entry.kind === "part") actions.push(["Быстрый просмотр", "view", () => openPartDrawing(entry)],
+        ["Парные детали…", "paired", () => beginPairing(entry)]);
       actions.push(["Переименовать…", "edit", () => renameEntry(entry, owner)]);
       if (entry.kind === "folder") {
         const currentColor = entry.color ?? "yellow";
@@ -1285,7 +1588,7 @@ export function mountWorkplaces({ request, navigateLayout, addRegisteredParts, f
         actions.push([entry.model ? "Снять признак изделия" : "Обозначить как изделие", entry.model ? "close" : "check",
           () => updateFolder(entry, { model: !entry.model })]);
       }
-      if (entry.kind === "kit") actions.push(["Раскладка комплекта", "layout", () => openKitLayout(entry)],
+      if (entry.kind === "kit") actions.push(["Раскладка комплекта", "layout", () => openKitLayoutFromMenu(entry)],
         ["Карта пошива", "sewing", () => openSewing(entry)]);
       actions.push(null, ...clipboardActions);
       if (entry.kind === "folder" && registryClipboard) {
@@ -1319,7 +1622,7 @@ export function mountWorkplaces({ request, navigateLayout, addRegisteredParts, f
 
     function acceptsRegistryCommand(event) {
       const target = event.target;
-      return !event.defaultPrevented && target instanceof Element && menu.hidden && !document.querySelector("dialog[open]")
+      return !pairing && !event.defaultPrevented && target instanceof Element && menu.hidden && !document.querySelector("dialog[open]")
         && !target.isContentEditable && !target.closest("input, select, textarea, [role=textbox], [data-shortcut-id]");
     }
 
@@ -1490,6 +1793,7 @@ export function mountWorkplaces({ request, navigateLayout, addRegisteredParts, f
 
     function bindIconDrag(control, id) {
       control.addEventListener("dragstart", event => {
+        if (pairing) { event.preventDefault(); return; }
         closeMenu();
         const shortcut = findShortcut(id);
         if (shortcut) replaceRegistrySelection([], id);
@@ -1511,7 +1815,12 @@ export function mountWorkplaces({ request, navigateLayout, addRegisteredParts, f
 
     function makeIcon(entry) {
       const control = button("", event => {
-        toggleRegistrySelection(entry.id, event);
+        if (pairing) {
+          if (pairing.saving || entry.kind !== "part" || pairing.anchor.id === entry.id || event.detail > 1) return;
+          if (!pairing.chosen.delete(entry.id)) pairing.chosen.add(entry.id);
+          pairing.error = "";
+          updateRegistrySelection();
+        } else toggleRegistrySelection(entry.id, event);
         control.focus({ preventScroll: true });
       });
       control.classList.add("registry-desktop-icon");
@@ -1520,17 +1829,31 @@ export function mountWorkplaces({ request, navigateLayout, addRegisteredParts, f
       control.dataset.registryId = entry.id;
       control.title = pathOf(entry);
       control.setAttribute("aria-label", registryEntryType(entry) + " · " + entry.name);
-      control.setAttribute("aria-pressed", String(registrySelection.has(entry.id)));
-      control.draggable = true;
+      control.setAttribute("aria-pressed", String(pairing ? pairing.chosen.has(entry.id) : registrySelection.has(entry.id)));
+      updatePairHighlight(control, highlightedPairNumber());
+      control.draggable = !pairing;
+      if (pairing && entry.kind !== "folder" && (entry.kind !== "part" || pairing.anchor.id === entry.id)) {
+        control.setAttribute("aria-disabled", "true");
+      }
+      if (pairing?.anchor.id === entry.id) control.classList.add("is-pairing-anchor");
       control.append(registryIcon(entry.kind), el("span", entry.name, "registry-icon-label"));
       if (entry.kind === "folder") applyFolderColor(control, entry.color);
-      control.addEventListener("dblclick", event => { if (!selectionModifier(event)) openEntry(entry); });
+      control.addEventListener("dblclick", event => {
+        if (!selectionModifier(event) && (!pairing || entry.kind === "folder")) openEntry(entry);
+      });
       control.addEventListener("contextmenu", event => {
         event.preventDefault();
         event.stopPropagation();
-        openEntryMenu(entry, control, event);
+        if (!pairing) openEntryMenu(entry, control, event);
       });
       control.addEventListener("keydown", event => {
+        if (pairing) {
+          if (event.key === "Enter" && entry.kind === "folder") {
+            event.preventDefault();
+            openEntry(entry);
+          }
+          return;
+        }
         if (event.key === "Enter" || event.key === "F2" || menuKey(event)) {
           event.preventDefault();
           if (event.key === "Enter") openEntry(entry);
@@ -1541,6 +1864,35 @@ export function mountWorkplaces({ request, navigateLayout, addRegisteredParts, f
       bindIconDrag(control, entry.id);
       if (entry.kind === "folder") bindDrop(control, entry.id);
       return control;
+    }
+
+    function registryItem(entry, list = false) {
+      const icon = makeIcon(entry);
+      if (list) icon.classList.add("registry-list-entry");
+      if (pairing) return icon;
+      const partners = pairedParts(entry).map(part => {
+        const key = registryPairKey(entry.id, part.id);
+        return { part, key, number: registryPairNumbers.get(key) };
+      })
+        .sort((first, second) => first.number - second.number);
+      if (!partners.length) return icon;
+      const item = el("div", icon, list ? "registry-paired-item registry-paired-list-item" : "registry-paired-item");
+      const badges = el("div", "", "registry-pair-badges");
+      for (const { part, key, number } of partners) {
+        const target = `${part.name} · ${pathOf(find(part.parent))}`;
+        const badge = button(String(number), () => {
+          highlightedPair = highlightedPair?.key === key ? null : { key, ids: [entry.id, part.id] };
+          updateRegistrySelection();
+        });
+        badge.classList.add("registry-pair-badge");
+        badge.dataset.pairNumber = number;
+        badge.style.setProperty("--registry-pair-hue", pairHue(number));
+        badge.setAttribute("aria-label", `Связь ${number} · ${target}`);
+        badge.setAttribute("aria-pressed", String(highlightedPair?.key === key));
+        badges.append(badge);
+      }
+      item.append(badges);
+      return item;
     }
 
     function findFreeCell(cell, occupied, columns) {
@@ -1634,7 +1986,7 @@ export function mountWorkplaces({ request, navigateLayout, addRegisteredParts, f
       for (const entry of root) {
         let cell = desktopCells.get(entry.id);
         if (!cell) next = cell = place(entry, next);
-        placeDesktopIcon(makeIcon(entry), cell);
+        placeDesktopIcon(registryItem(entry), cell);
       }
       icons.style.minHeight = rows * iconHeight + 2 * desktopInset + "px";
     }
@@ -1718,8 +2070,13 @@ export function mountWorkplaces({ request, navigateLayout, addRegisteredParts, f
       const rows = el("tbody");
       for (const entry of items) {
         const row = el("tr");
-        const name = makeIcon(entry);
-        name.classList.add("registry-list-entry");
+        const name = registryItem(entry, true);
+        if (pairing && entry.kind === "part" && entry.id !== pairing.anchor.id) {
+          row.classList.add("registry-pairable-row");
+          row.addEventListener("click", event => {
+            if (event.detail < 2 && !event.target.closest("button")) name.click();
+          });
+        }
         row.append(el("td", name), el("td", registryEntryType(entry)),
           registryDateCell(entry.createdAt), registryDateCell(entry.updatedAt));
         rows.append(row);
@@ -1768,7 +2125,7 @@ export function mountWorkplaces({ request, navigateLayout, addRegisteredParts, f
           body.replaceChildren(folderEntryList(items, sort.value, changeSort));
         } else {
           const grid = el("div", "", "registry-icon-grid");
-          grid.append(...items.map(entry => makeIcon(entry)));
+          grid.append(...items.map(entry => registryItem(entry)));
           body.replaceChildren(grid);
         }
       }
@@ -1825,41 +2182,50 @@ export function mountWorkplaces({ request, navigateLayout, addRegisteredParts, f
       const editor = { body, saving: false };
       model.kitEditor = editor;
 
-      void get("/api/registry", { id: entry.id }).then(kit => {
+      void Promise.all([get("/api/registry", { id: entry.id }), refreshRegistry()]).then(([kit]) => {
         if (registryWindows.get(entry.id) !== model) return;
         const picker = itemPicker(["part"], kit.members, { mode: "kit", folder: kit.parent });
-        const fields = el("div", picker.section, "registry-kit-editor-fields");
+        const fields = el("div", picker.toolbar, "registry-kit-editor-fields");
+        fields.append(picker.section);
         editor.refresh = picker.refresh;
         let revision = kit.revision;
-        let savedMembers = JSON.stringify(picker.values());
-        editor.dirty = () => JSON.stringify(picker.values()) !== savedMembers;
+        let savedMembers = picker.values();
+        editor.dirty = () => JSON.stringify(picker.values()) !== JSON.stringify(savedMembers.filter(({ id }) => find(id)));
         const error = el("p", "", "registry-kit-editor-error");
         error.setAttribute("role", "alert");
         const cancel = button("Отмена", () => model.closeEditor());
+        const layout = button("Раскладка комплекта", () => { if (form.reportValidity()) void submitKit(true); }, { icon: "layout" });
         const save = el("button", "Сохранить", "button primary");
         save.type = "submit";
         const actions = el("footer", error, "registry-kit-editor-actions");
-        actions.append(cancel, save);
+        actions.append(layout, cancel, save);
         const form = el("form", fields, "registry-kit-editor");
         form.append(actions);
-        form.onsubmit = async event => {
-          event.preventDefault();
+        async function submitKit(openingLayout) {
           if (editor.saving) return;
           error.textContent = "";
-          editor.saving = save.disabled = cancel.disabled = true;
+          editor.saving = save.disabled = cancel.disabled = layout.disabled = true;
           try {
             const members = picker.values();
-            const result = await post("/api/registry", { action: "save", kind: "kit", id: entry.id, revision,
-              name: kit.name, parent: kit.parent, members });
-            revision = result.revision;
-            savedMembers = JSON.stringify(members);
-            await refreshRegistry();
-            model.redrawEditor?.();
+            if (openingLayout && !members.length) throw new Error("Добавьте детали в комплект перед раскладкой.");
+            if (!openingLayout || editor.dirty()) {
+              const result = await post("/api/registry", { action: "save", kind: "kit", id: entry.id, revision,
+                name: kit.name, parent: kit.parent, members });
+              revision = result.revision;
+              savedMembers = members;
+              await refreshRegistry();
+              model.redrawEditor?.();
+            }
+            if (openingLayout) await openKitLayout(entry.id);
           } catch (failure) {
             error.textContent = failure.message;
           } finally {
-            editor.saving = save.disabled = cancel.disabled = false;
+            editor.saving = save.disabled = cancel.disabled = layout.disabled = false;
           }
+        }
+        form.onsubmit = event => {
+          event.preventDefault();
+          void submitKit(false);
         };
         body.replaceChildren(form);
       }).catch(failure => {
@@ -1869,13 +2235,13 @@ export function mountWorkplaces({ request, navigateLayout, addRegisteredParts, f
       return body;
     }
 
-    function cadEditorContents(model) {
+    function cadEditorContents(windowId, model) {
       const editor = model.cadEditor;
+      model.openSavedPart = part => openCadWindow(part, windowId);
       if (!editor.body) {
         const host = el("div", "", "workplace-cad");
         editor.body = el("div", host, "registry-window-body registry-cad-editor-content");
-        editor.instance = mountRegistryCad(host, editor, () => model.closeEditor(), () => model.redrawEditor());
-        host.querySelector(".cad-actions").prepend(button("Новый чертёж", () => openCadWindow(null), { icon: "plus" }));
+        editor.instance = mountRegistryCad(host, editor, () => model.closeEditor(), () => model.redrawEditor(), part => model.openSavedPart(part));
       }
       return editor.body;
     }
@@ -1889,7 +2255,7 @@ export function mountWorkplaces({ request, navigateLayout, addRegisteredParts, f
       const isTrash = folder === registryTrash;
       const isApp = Boolean(folder.app);
       const isKit = folder.kind === "kit";
-      const isCad = folder === registryCad;
+      const isCad = folder.app === "cad";
       const node = el("section", "", "registry-window");
       node.tabIndex = -1;
       node.dataset.folderId = folder.id;
@@ -1948,7 +2314,9 @@ export function mountWorkplaces({ request, navigateLayout, addRegisteredParts, f
         saveBounds();
         registryWindows.delete(folder.id);
         drawWindows();
-        surface.focus({ preventScroll: true });
+        const source = windowNodes.get(model.sourceWindowId);
+        const savedPart = source?.querySelector('.cad-saved-parts-content:not([hidden]) .cad-saved-part[aria-pressed="true"]');
+        (savedPart ?? source ?? surface).focus({ preventScroll: true });
       };
       if (isKit || isCad) {
         model.closeEditor = closeWindow;
@@ -1961,7 +2329,7 @@ export function mountWorkplaces({ request, navigateLayout, addRegisteredParts, f
       }
       windowControl("Закрыть", "close", closeWindow);
       titlebar.append(controls);
-      const contents = isCad ? [cadEditorContents(model)] : isKit ? [kitEditorContents(folder, model)]
+      const contents = isCad ? [cadEditorContents(folder.id, model)] : isKit ? [kitEditorContents(folder, model)]
         : isApp ? [applicationBody(folder, model)] : isTrash ? [registryTrashContent(async () => {
         await refreshRegistry();
         if (desktop.isConnected) drawViews();
@@ -1969,7 +2337,11 @@ export function mountWorkplaces({ request, navigateLayout, addRegisteredParts, f
       const body = contents.at(-1);
       body.onscroll = () => { model.scroll = body.scrollTop; };
       node.append(titlebar, ...contents);
-      node.addEventListener("pointerdown", () => bringForward(folder.id));
+      if (pairing && folder.kind === "folder") node.append(pairingControls(folder.id));
+      node.addEventListener("pointerdown", () => {
+        bringForward(folder.id);
+        if (folder.kind === "folder") focusPairingFolder(folder.id);
+      });
       node.addEventListener("focusin", () => bringForward(folder.id));
       function bindWindowGesture(handle, edge = "") {
         let drag = null;
@@ -2024,11 +2396,12 @@ export function mountWorkplaces({ request, navigateLayout, addRegisteredParts, f
       openWindows.replaceChildren();
       for (const shortcut of pinnedShortcuts) addTaskButton(shortcut, registryWindows.get(shortcut.id), true);
       for (const [id, model] of registryWindows) {
-        const folder = findShortcut(id) ?? find(id);
-        if (!folder.app) addTaskButton(folder, model);
+        const folder = registryWindowEntry(id, model);
+        if (!pinnedShortcuts.includes(folder)) addTaskButton(folder, model);
         if (!model.minimized) makeWindow(folder, model);
       }
       updateActiveWindow();
+      updatePairingControls();
       updateWorkClocks();
     }
 
@@ -2067,6 +2440,7 @@ export function mountWorkplaces({ request, navigateLayout, addRegisteredParts, f
     desktop.addEventListener("focusin", event => {
       const folder = event.target.closest(".registry-window")?.dataset.folderId;
       keyboardFolder = surface.contains(event.target) ? null : find(folder)?.kind === "folder" ? folder : undefined;
+      if (keyboardFolder !== undefined) focusPairingFolder(keyboardFolder);
     }, { signal: events.signal });
     document.addEventListener("pointerdown", event => {
       if (!menu.contains(event.target) && !(menuOwner === start && start.contains(event.target))) closeMenu();
@@ -2077,6 +2451,13 @@ export function mountWorkplaces({ request, navigateLayout, addRegisteredParts, f
       if (event.key === "Escape" && !menu.hidden) {
         event.preventDefault();
         closeMenu(true);
+      } else if (event.key === "Escape" && pairing && desktop.contains(event.target)) {
+        event.preventDefault();
+        endPairing();
+      } else if (event.key === "Escape" && highlightedPair && desktop.contains(event.target)) {
+        event.preventDefault();
+        highlightedPair = null;
+        updateRegistrySelection();
       }
     }, { signal: events.signal });
     menu.addEventListener("keydown", event => {
@@ -2156,64 +2537,188 @@ export function mountWorkplaces({ request, navigateLayout, addRegisteredParts, f
     sheet.src = `/api/part-preview.svg?${new URLSearchParams({ id: entry.id })}`;
   }
 
-  function mountRegistryCad(host, editor, onBack, onSaved) {
+  function mountRegistryCad(host, editor, onBack, onSaved, onEditSavedPart) {
     let record = editor.document;
-    const savePart = ({ entities, pattern, partLegend }) => new Promise((resolve, reject) => {
+    const isMainDrawing = record?.kind !== "part";
+    const sourceDrawingKey = isMainDrawing ? record?.sourceDrawingKey ?? record?.id ?? crypto.randomUUID().replaceAll("-", "") : null;
+    let savedParts = [];
+    let savedPartsLoaded = false;
+    let savedPartsRequest = 0;
+
+    function showSavedParts({ useRegistry = false, loading = false, error = "" } = {}) {
+      const visible = useRegistry ? savedParts.flatMap(part => {
+        const entry = find(part.id);
+        return entry?.kind === "part" ? [{ ...part, ...entry }] : [];
+      }) : savedParts;
+      const items = visible.map(part => {
+        const parent = find(part.parent);
+        const showFolder = part.parent !== (record?.parent ?? null) && (!part.parent || parent);
+        return { ...part, folder: showFolder ? pathOf(parent) : "", folderPath: pathOf(parent),
+          pairedParts: pairedParts(part).map(other => ({ id: other.id, name: other.name, folder: pathOf(find(other.parent)) })) };
+      }).sort((a, b) => registryNameOrder.compare(a.name, b.name));
+      instance.setSavedParts?.(items, { loading, error });
+    }
+
+    function refreshSavedParts() {
+      const drawingId = record?.id;
+      showSavedParts({ useRegistry: true, loading: Boolean(drawingId && !savedPartsLoaded) });
+      const version = ++savedPartsRequest;
+      const source = drawingId ? { id: drawingId } : { sourceDrawingKey };
+      void get("/api/registry", { mode: "drawing-parts", ...source }).then(({ entries: parts = [] }) => {
+        if (version !== savedPartsRequest) return;
+        savedParts = parts;
+        savedPartsLoaded = true;
+        showSavedParts();
+      }).catch(() => {
+        if (version === savedPartsRequest) showSavedParts({ useRegistry: true, error: "Не удалось загрузить сохранённые детали." });
+      });
+    }
+
+    const savePart = ({ entities, pattern, partLegend, sourceEntityIds }) => new Promise((resolve, reject) => {
       const hasRememberedFolder = cadPartFolder === "" || find(cadPartFolder)?.kind === "folder";
-      const parent = folderSelect(hasRememberedFolder ? cadPartFolder : record?.parent);
+      let folder = (hasRememberedFolder ? cadPartFolder : record?.parent) || null;
       const previous = () => pattern && entries.find(item => item.kind === "part" &&
-        item.patternId === pattern.id && item.parent === (parent.value || null));
+        item.patternId === pattern.id && item.parent === folder &&
+        (!sourceDrawingKey || !item.sourceDrawingKey || item.sourceDrawingKey === sourceDrawingKey));
       const title = input("text", previous()?.name || (pattern ? pattern.number + " · " + pattern.name : ""),
         { required: true, maxLength: 255 });
       const content = el("div", field("Название детали", title), "workplace-form-grid");
-      const destination = el("p", "", "workplace-form-note");
-      content.append(field("Сохранить в папку", parent), destination);
+      const update = el("small");
+      const showUpdate = () => { update.textContent = previous() ? "Обновится сохранённая деталь в этой папке." : ""; };
+      const destination = registryFolderField("Сохранить в папку", "Обзор", "Выбрать папку для сохранения детали", id => {
+        folder = id;
+        showUpdate();
+      });
+      destination.showFolder(folder);
+      content.append(destination.section);
       const legendEnabled = input("checkbox", "", { checked: Boolean(partLegend) });
-      const developer = input("text", partLegend?.developer || "", { maxLength: 255 });
+      const developer = input("text", partLegend?.developer || "", {
+        id: "workplace-save-part-developer", maxLength: 255, autoComplete: "off",
+      });
+      const developerLabel = el("label", "Разработчик");
+      developerLabel.htmlFor = developer.id;
+      const developerField = el("div", developerLabel, "workplace-field");
+      developerField.append(developer);
       const comments = el("textarea");
       comments.value = partLegend?.comments || "";
-      comments.maxLength = 2000;
+      comments.maxLength = PART_COMMENT_LIMIT;
+      const designerComments = Object.assign(el("textarea"), { value: partLegend?.designerComments || "", maxLength: 2000 });
       const legendFields = el("div", "", "workplace-form-grid registry-part-legend-form");
-      legendFields.append(field("Разработчик", developer), field("Дата составления", input("text", partLegend?.date || "", { readOnly: true })),
-        field("Особые комментарии", comments));
+      legendFields.append(developerField, field("Дата составления", input("text", "Автоматически", { readOnly: true })),
+        field("Комментарий", comments), field("Личный комментарий конструктора", designerComments));
       legendFields.hidden = !legendEnabled.checked;
-      legendEnabled.onchange = () => { legendFields.hidden = !legendEnabled.checked; };
-      content.append(field("Добавить легенду детали", legendEnabled), legendFields);
-      const update = el("small");
-      const showDestination = () => {
-        destination.textContent = "Путь сохранения · " + pathOf(find(parent.value));
-        update.textContent = previous() ? "Обновится сохранённая деталь в этой папке." : "";
+      let legendChoiceChanged = false;
+      legendEnabled.onchange = () => {
+        legendChoiceChanged = true;
+        legendFields.hidden = !legendEnabled.checked;
       };
+      content.append(field("Заполнить штамп детали", legendEnabled), legendFields);
       if (pattern) {
         content.append(update);
+        showUpdate();
         if (pattern.checkSewing) content.append(el("p", "Линия стачивания менялась в 2D. Сверьте парные кромки и насечки."));
       }
-      parent.onchange = showDestination;
-      showDestination();
-      modal.addEventListener("close", () => { if (modal.returnValue !== "saved") reject(new Error("Сохранение детали отменено.")); }, { once: true });
+      const developerLifecycle = new AbortController();
+      const signal = developerLifecycle.signal;
+      let developerPicker;
+      let defaultDeveloperReady;
+      modal.addEventListener("close", () => {
+        developerLifecycle.abort();
+        if (modal.returnValue !== "saved") reject(new Error("Сохранение детали отменено."));
+      }, { once: true });
       formDialog(record?.kind === "part" ? "Сохранить как новую деталь" : "Сохранить деталь", content, "Сохранить", async () => {
+        await defaultDeveloperReady;
+        if (legendEnabled.checked) await developerPicker?.commit();
         const old = previous();
-        const folder = parent.value;
-        const part = await post("/api/registry", { action: "save", kind: "part", parent: folder || null,
+        const part = await post("/api/registry", { action: "save", kind: "part", parent: folder,
           name: title.value, entities, ...(pattern ? { pattern } : {}),
-          ...(legendEnabled.checked ? { partLegend: { developer: developer.value, comments: comments.value } } : {}),
+          ...(legendEnabled.checked ? { partLegend: { developer: developer.value, comments: comments.value,
+            employeeComments: "", designerComments: designerComments.value } } : {}),
+          ...(sourceDrawingKey && sourceEntityIds?.length ? { sourceDrawingKey, sourceEntityIds } : {}),
           ...(old ? { id: old.id, revision: old.revision } : {}) });
-        cadPartFolder = folder;
-        try { localStorage.setItem(CAD_PART_FOLDER_KEY, folder); } catch { /* Use the in-memory value. */ }
+        if (isMainDrawing && part.sourceDrawingKey === sourceDrawingKey) {
+          ++savedPartsRequest;
+          const item = { id: part.id, name: part.name, parent: part.parent, sourceEntityIds: part.sourceEntityIds,
+            pairedPartIds: part.pairedPartIds };
+          savedParts = [...savedParts.filter(saved => saved.id !== item.id), item];
+        }
+        cadPartFolder = folder ?? "";
+        try { localStorage.setItem(CAD_PART_FOLDER_KEY, cadPartFolder); } catch { /* Use the in-memory value. */ }
         await refreshRegistry();
         onSaved();
         resolve(part);
       });
+      if (cadDeveloperDirectory) {
+        if (!developer.value) {
+          let developerEdited = false;
+          developer.addEventListener("input", () => { developerEdited = true; }, { signal });
+          const applyDefault = ({ defaultName }) => {
+            if (signal.aborted || developerEdited) return;
+            developer.value = defaultName;
+            if (!legendChoiceChanged) {
+              legendEnabled.checked = Boolean(partLegend || defaultName);
+              legendFields.hidden = !legendEnabled.checked;
+            }
+          };
+          signal.addEventListener("abort", cadDeveloperDirectory.subscribe(applyDefault), { once: true });
+          defaultDeveloperReady = cadDeveloperDirectory.load().then(applyDefault, () => {});
+        }
+        developerPicker = mountCadDeveloperPicker(developer, { directory: cadDeveloperDirectory, signal });
+      }
     });
-    return mountCadEditor(host, { document: record, request, sketchupDesign: sketchupDesign && record?.kind !== "part",
-      onBack, onSavePart: savePart, onSaveDocument: async (value) => {
-      record = await post("/api/registry", { action: "save", kind: record?.kind ?? "drawing", parent: record?.parent ?? null,
+    async function persistDocument(value, folder) {
+      record = await post("/api/registry", { action: "save", kind: record?.kind ?? "drawing", parent: folder,
+        ...(sourceDrawingKey ? { sourceDrawingKey } : {}),
         ...(record ? { id: record.id, revision: record.revision } : {}), ...value });
       editor.document = record;
       await refreshRegistry();
       onSaved();
       return record;
-    } });
+    }
+
+    function saveDocument(value) {
+      if (record?.kind === "part") return persistDocument(value, record.parent);
+      return new Promise(resolve => {
+        const remembered = find(cadDrawingFolder);
+        const defaultFolder = remembered?.kind === "folder" ? remembered.id : null;
+        let folder = record ? record.parent : defaultFolder;
+        const moveNotice = el("p", "Главный чертёж будет перемещён в выбранную папку.", "workplace-form-note");
+        moveNotice.hidden = true;
+        const destination = registryFolderField("Сохранить в папку", "Обзор", "Выбрать папку для сохранения главного чертежа", id => {
+          folder = id;
+          moveNotice.hidden = !record || folder === record.parent;
+        });
+        destination.showFolder(folder);
+        const content = el("div", destination.section, "workplace-form-grid");
+        if (record) content.append(moveNotice);
+        modal.addEventListener("close", () => {
+          if (modal.returnValue !== "saved") resolve(false);
+        }, { once: true });
+        formDialog("Сохранить главный чертёж", content, "Сохранить", async () => {
+          destination.section.inert = true;
+          try {
+            const savedDocument = await persistDocument(value, folder);
+            cadDrawingFolder = savedDocument.parent ?? "";
+            try { localStorage.setItem(CAD_DRAWING_FOLDER_KEY, cadDrawingFolder); } catch { /* Use the in-memory value. */ }
+            resolve(savedDocument);
+          } finally { destination.section.inert = false; }
+        }, { lockWhileSaving: true });
+      });
+    }
+
+    const instance = mountCadEditor(host, { document: record, request, developerDirectory: cadDeveloperDirectory, sketchupDesign: sketchupDesign && isMainDrawing,
+      ...(isMainDrawing ? { savedParts: [], onOpenSavedPart: openPartDrawing, onEditSavedPart,
+        onPairSavedParts: async (id, add, remove) => { await changePartPairs(id, add, remove); onSaved(); } } : {}),
+      onBack, onSavePart: savePart, onSaveDocument: saveDocument });
+    if (isMainDrawing) {
+      editor.refreshSavedParts = refreshSavedParts;
+      editor.refreshPairData = refreshSavedParts;
+      refreshSavedParts();
+    } else {
+      editor.refreshPairData = () => instance.setPartPairs(pairedParts(find(record.id) ?? record));
+      editor.refreshPairData();
+    }
+    return instance;
   }
 
   async function downloadAttachment(endpoint, fallbackName, failureMessage) {
@@ -2234,7 +2739,12 @@ export function mountWorkplaces({ request, navigateLayout, addRegisteredParts, f
   }
 
   function downloadSewingPdf(params) {
-    return downloadAttachment(`/api/sewing-map.pdf?${new URLSearchParams(params)}`, "Карта пошива.pdf", "Не удалось скачать карту пошива.");
+    return downloadAttachment(`/api/sewing-map.pdf?${new URLSearchParams({ style: "2", ...params })}`,
+      "Карта пошива.pdf", "Не удалось скачать карту пошива.");
+  }
+
+  function downloadKitCuttingMap(params) {
+    return downloadAttachment(`/api/kit-cutting-map.pdf?${new URLSearchParams(params)}`, "Карта раскроя.pdf", "Не удалось скачать карту раскроя.");
   }
 
   async function sewingMap(entry) {
@@ -2252,23 +2762,27 @@ export function mountWorkplaces({ request, navigateLayout, addRegisteredParts, f
     const sheet = el("div", "", "sewing-map-sheet");
     const downloadError = el("small", "", "workplace-dialog-error");
     downloadError.setAttribute("role", "alert");
+    const pdfStyle = select([["2", "Стиль 2 · Перечень и чертежи"], ["1", "Стиль 1 · Карта со швами"]], "2");
     const savedLayout = select([["", "Без раскладки"]], "");
     const layoutField = field("Раскладка в PDF", savedLayout);
-    layoutField.hidden = true;
     const layouts = [];
+    const updateLayoutField = () => { layoutField.hidden = pdfStyle.value !== "1" || !layouts.length; };
+    pdfStyle.onchange = updateLayoutField;
+    updateLayoutField();
     const download = button("Скачать PDF", async () => {
       download.disabled = true;
       downloadError.textContent = "";
       try {
-        const chosen = savedLayout.value === "" ? null : layouts[Number(savedLayout.value)];
-        await downloadSewingPdf({ kitId: entry.id, ...(chosen ? { widthMm: chosen.widthMm, quantity: chosen.quantity } : {}) });
+        const chosen = pdfStyle.value === "1" && savedLayout.value !== "" ? layouts[Number(savedLayout.value)] : null;
+        await downloadSewingPdf({ kitId: entry.id, style: pdfStyle.value,
+          ...(chosen ? { widthMm: chosen.widthMm, quantity: chosen.quantity } : {}) });
       } catch (error) { downloadError.textContent = error.message; }
       finally { download.disabled = false; }
     }, { primary: true, disabled: true });
     const close = button("Закрыть", () => dialog.close());
     close.autofocus = true;
     const footer = el("footer", close, "dialog-actions");
-    footer.append(layoutField, downloadError, download);
+    footer.append(field("Стиль PDF", pdfStyle), layoutField, downloadError, download);
     dialog.append(el("header", heading, "drawing-dialog-heading"), body, footer);
     dialog.addEventListener("close", () => dialog.remove(), { once: true });
     document.body.append(dialog);
@@ -2284,7 +2798,7 @@ export function mountWorkplaces({ request, navigateLayout, addRegisteredParts, f
         savedLayout.add(new Option(`${layout.widthMm} мм · ${layout.quantity} компл.`, String(layouts.length)));
         layouts.push(layout);
       }
-      layoutField.hidden = !layouts.length;
+      updateLayoutField();
       if (!parts.some(part => part.pattern?.sewing?.length)) {
         sheet.append(el("p", "В комплекте нет сохранённых швов.", "sewing-map-note"));
       }
@@ -2357,14 +2871,126 @@ export function mountWorkplaces({ request, navigateLayout, addRegisteredParts, f
     const designation = input("text", old?.designation ?? "", { maxLength: 255, placeholder: "Например, Диван Астон, левый модуль" });
     const notes = Object.assign(el("textarea"), { value: old?.notes ?? "", maxLength: 2000, rows: 3,
       placeholder: "Например, сначала раскроить подкладку" });
+    const drawing = orderDrawingField(old);
     const fields = el("div", field("Номер заказа", number), "workplace-form-grid");
-    fields.append(field("Что кроим", designation), field("Комментарий для оператора", notes));
+    fields.append(field("Что кроим", designation), field("Комментарий для оператора", notes), drawing.section);
     formDialog(old ? "Изменить наряд" : "Новый наряд", fields, "Сохранить", async () => {
+      const productDrawing = await drawing.payload();
       const result = await post("/api/orders", { action: old ? "update-meta" : "save", number: number.value, notes: notes.value,
-        designation: designation.value, ...(old ? { id: old.id, revision: old.revision } : {}) });
+        designation: designation.value, ...(old ? { id: old.id, revision: old.revision } : {}),
+        ...(productDrawing !== undefined ? { productDrawing } : {}) });
       selectedOrder = result.id;
       await render();
+    }, { lockWhileSaving: true });
+  }
+
+  function orderDrawingUrl(order) {
+    return `/api/order-product-drawing?${new URLSearchParams({ id: order.id, ...(tab === "operator" ? { published: 1 } : {}) })}`;
+  }
+
+  function orderDrawingType(file) {
+    if (file.type) return file.type;
+    if (/\.png$/i.test(file.name)) return "image/png";
+    if (/\.jpe?g$/i.test(file.name)) return "image/jpeg";
+    return "";
+  }
+
+  function orderDrawingField(order) {
+    const picker = input("file", "", { accept: ORDER_DRAWING_TYPES.join(",") });
+    const section = el("div", field("Чертёж изделия", picker), "workplace-order-drawing-field");
+    const preview = Object.assign(new Image(), { alt: "Чертёж изделия" });
+    const filename = el("span");
+    const error = el("small", "", "workplace-dialog-error");
+    error.setAttribute("role", "alert");
+    let removed = false;
+    let encoded;
+    const remove = button("Убрать чертёж", () => {
+      removed = Boolean(order?.productDrawing);
+      picker.value = "";
+      update();
     });
+    const selected = el("div", preview, "workplace-order-drawing-selection");
+    const details = el("div", filename);
+    details.append(remove);
+    selected.append(details);
+    section.append(selected, error);
+
+    function showPreview(src) {
+      if (src && preview.getAttribute("src") !== src) preview.src = src;
+      if (!src) preview.removeAttribute("src");
+      preview.hidden = !src;
+    }
+
+    function reportProblem(problem) {
+      picker.setCustomValidity(problem);
+      error.textContent = problem;
+    }
+
+    function update() {
+      const file = picker.files[0];
+      const contentType = file && orderDrawingType(file);
+      const problem = file && (!ORDER_DRAWING_TYPES.includes(contentType) ? "Выберите файл PNG или JPEG."
+        : !file.size || file.size > ORDER_DRAWING_MAX_BYTES ? "Выберите изображение размером до 8 МБ." : "");
+      reportProblem(problem || "");
+      encoded = undefined;
+      const saved = !removed && order?.productDrawing;
+      showPreview(saved ? orderDrawingUrl(order) : "");
+      filename.textContent = file?.name ?? saved?.name ?? "";
+      selected.hidden = !file && !saved;
+      if (file && !problem) {
+        const read = new Promise((resolve, reject) => {
+          const reader = new FileReader();
+          reader.addEventListener("load", () => resolve(reader.result.split(",", 2)[1]), { once: true });
+          reader.addEventListener("error", () => reject(new Error("Не удалось прочитать чертёж изделия.")), { once: true });
+          reader.readAsDataURL(file);
+        });
+        encoded = read;
+        read.then(data => { if (encoded === read) showPreview(`data:${contentType};base64,${data}`); },
+          failure => { if (encoded === read) reportProblem(failure.message); });
+      }
+    }
+    picker.addEventListener("change", update);
+    update();
+
+    return { section, async payload() {
+      const file = picker.files[0];
+      if (!file) return removed ? null : undefined;
+      if (!picker.checkValidity()) throw new Error(picker.validationMessage);
+      const data = await encoded;
+      return { name: file.name, contentType: orderDrawingType(file), data };
+    } };
+  }
+
+  function openOrderDrawing(order) {
+    const dialog = el("dialog", "", "plotter-dialog workplace-dialog workplace-order-drawing-dialog");
+    const title = el("h2", "Чертёж изделия");
+    const close = button("Закрыть", () => dialog.close(), { icon: "close", iconOnly: true });
+    close.autofocus = true;
+    const heading = el("header", title, "drawing-dialog-heading");
+    heading.append(close);
+    const image = Object.assign(new Image(), { alt: orderProduct(order) || "Чертёж изделия", hidden: true });
+    const status = el("p", "Загружаем чертёж…", "registry-drawing-status");
+    status.setAttribute("role", "status");
+    const body = el("div", status, "workplace-order-drawing-body");
+    body.append(image);
+    dialog.setAttribute("aria-label", "Чертёж изделия");
+    dialog.append(heading, body);
+    dialog.addEventListener("close", () => dialog.remove(), { once: true });
+    image.addEventListener("load", () => { status.hidden = true; image.hidden = false; }, { once: true });
+    image.addEventListener("error", () => { status.textContent = "Не удалось загрузить чертёж изделия."; }, { once: true });
+    document.body.append(dialog);
+    dialog.showModal();
+    image.src = orderDrawingUrl(order);
+  }
+
+  function orderDrawingPreview(order) {
+    const open = button("Открыть чертёж изделия", () => openOrderDrawing(order));
+    open.classList.add("workplace-order-drawing-preview");
+    open.setAttribute("aria-label", "Открыть чертёж изделия");
+    const image = Object.assign(new Image(), { alt: "", src: orderDrawingUrl(order), decoding: "async" });
+    image.addEventListener("error", () => { image.hidden = true; }, { once: true });
+    open.replaceChildren(image, el("span", "Чертёж изделия"));
+    return open;
   }
 
   function cutDialog(order, old) {
@@ -2377,6 +3003,27 @@ export function mountWorkplaces({ request, navigateLayout, addRegisteredParts, f
         name: title.value, members: picker.values() });
       await render();
     });
+  }
+
+  function kitLayoutWidthControl(next, widthMm) {
+    const width = input("number", widthMm, { min: 1, max: layoutWidths?.().maxWidthMm ?? "", step: "any", required: true });
+    const form = el("form", field("Ширина ткани, мм", width), "workplace-kit-width");
+    const apply = el("button", "Применить ширину", "button");
+    apply.type = "submit";
+    form.append(apply);
+    if (next.savedWidths?.length) {
+      const widths = el("datalist");
+      widths.id = "kit-layout-saved-widths";
+      for (const value of next.savedWidths) widths.append(new Option(String(value), value));
+      width.setAttribute("list", widths.id);
+      form.append(widths);
+    }
+    const changeWidth = execute(() => openKitLayout(next.kitId, width.valueAsNumber));
+    form.onsubmit = event => {
+      event.preventDefault();
+      if (width.valueAsNumber !== widthMm) void changeWidth();
+    };
+    return form;
   }
 
   async function showLayout(next) {
@@ -2403,16 +3050,17 @@ export function mountWorkplaces({ request, navigateLayout, addRegisteredParts, f
     }));
     dock.replaceChildren(back, heading, error);
     if (mode === "kit") {
-      dock.append(button("Состав комплекта", execute(() => kitCompositionDialog(next.kitId)), { icon: "kit" }));
+      dock.append(kitLayoutWidthControl(next, result.widthMm),
+        button("Состав комплекта", execute(() => kitCompositionDialog(next.kitId)), { icon: "kit" }));
     }
-    dock.append(button("Скачать карту пошива", execute(async () => {
-      if (mode !== "kit" && flushLayout && !await flushLayout()) {
-        throw new Error("Сохраните раскладку перед скачиванием карты пошива.");
-      }
-      const params = mode === "kit" ? { kitId: next.kitId, widthMm: result.widthMm, quantity: result.quantity }
-        : next.id ? { cutId: next.id, mode: next.previewSource ?? mode } : { workspace: 1 };
-      await downloadSewingPdf(params);
-    })));
+    if (!next.id) {
+      dock.append(button("Скачать карту пошива", execute(async () => {
+        if (mode !== "kit" && flushLayout && !await flushLayout()) {
+          throw new Error("Сохраните раскладку перед скачиванием карты пошива.");
+        }
+        await downloadSewingPdf(mode === "kit" ? { kitId: next.kitId, quantity: result.quantity } : { workspace: 1 });
+      })));
+    }
     dock.append(xiaoActions, printerActions);
     if (mode === "design") {
       dock.append(button("Предпросмотр", execute(() => showLayout({ ...next, mode: "preview", editable: true }))));
@@ -2424,8 +3072,8 @@ export function mountWorkplaces({ request, navigateLayout, addRegisteredParts, f
         const picker = itemPicker(["part", "kit"]);
         if (!next.id) picker.section.prepend(button("Открыть DXF / DWG с диска", () => { modal.close(); openFile(); }));
         formDialog("Добавить из реестра", picker.section, "Добавить на стол", async () => {
-          const result = await post("/api/registry", { action: "collect", members: picker.values() });
-          addRegisteredParts(result.paths);
+          const result = await post("/api/registry", { action: "collect", members: picker.values(), includePartPairs: true });
+          addRegisteredParts(result.paths, result.partPairs);
         });
       })));
       if (mode === "operator" && result?.canReleaseCut) dock.append(button("Вернуть в очередь", execute(async () => {
@@ -2484,6 +3132,8 @@ export function mountWorkplaces({ request, navigateLayout, addRegisteredParts, f
     const done = order.cuts.filter(cut => cut.status === "done").length;
     const actions = [button(designerOrderView === "analysis" && !operator ? "К анализу" : "Все наряды",
       execute(() => openOrder(null)), { icon: "back" })];
+    if (order.cuts.length) actions.push(button("Скачать карту пошива",
+      execute(() => downloadSewingPdf({ orderId: order.id, mode: operator ? "operator" : "preview" })), { icon: "download" }));
     if (!operator) {
       const canReopen = order.cuts.every(cut => cut.status === "pending");
       const hasActiveCut = order.cuts.some(cut => cut.status === "active");
@@ -2512,16 +3162,25 @@ export function mountWorkplaces({ request, navigateLayout, addRegisteredParts, f
       await render();
       focusWorkplaceHeading();
     }), { primary: true }));
-    host.append(workHeading(`Наряд № ${order.number}`, orderContext(order), actions));
+    const heading = workHeading(`Наряд № ${order.number}`, orderContext(order), actions);
+    heading.classList.add("workplace-order-header-title");
+    const controls = heading.lastElementChild;
+    controls.classList.add("workplace-order-header-actions");
     const overview = el("section", orderDates(order), "workplace-order-overview");
     overview.append(progressRow(done, order.cuts.length));
     if (draft) overview.append(el("span", "Черновик", "workplace-chip"));
     if (order.notes) overview.append(el("p", order.notes, "workplace-order-notes"));
-    host.append(overview);
     const finished = done > 0 && done === order.cuts.length;
     const totals = workStats(order.stats, { order: true, finished, draft });
     totals.classList.add("workplace-order-totals");
-    host.append(totals);
+    const grid = el("div", heading, "workplace-order-header-grid");
+    grid.append(controls, overview, totals);
+    const header = el("section", grid, "workplace-order-header");
+    if (order.productDrawing) {
+      header.classList.add("has-drawing");
+      grid.append(orderDrawingPreview(order));
+    }
+    host.append(header);
     host.append(el("h2", `Ткани · ${order.cuts.length}`, "workplace-section-title"));
     const list = el("div", "", "workplace-cards workplace-cut-list");
     for (const cut of order.cuts) {
@@ -2925,6 +3584,9 @@ export function mountWorkplaces({ request, navigateLayout, addRegisteredParts, f
   }
 
   function saveDesignerAccess(token) {
+    cadDeveloperDirectory = token ? createCadDeveloperDirectory((url, options = {}) => request(url, {
+      ...options, headers: { ...options.headers, Authorization: `Bearer ${token}` },
+    })) : null;
     try {
       if (token) sessionStorage.setItem(DESIGNER_ACCESS_KEY, token);
       else sessionStorage.removeItem(DESIGNER_ACCESS_KEY);
@@ -2938,8 +3600,9 @@ export function mountWorkplaces({ request, navigateLayout, addRegisteredParts, f
       let access;
       try { access = await post("/api/designer-access", { action: "enter", pin: pin.value }); }
       finally { pin.value = ""; }
-      await enterRole("designer");
       saveDesignerAccess(access.token);
+      try { await enterRole("designer"); }
+      catch (error) { saveDesignerAccess(null); throw error; }
     }, { lockWhileSaving: true });
     modal.addEventListener("close", () => { if (tab === "designer") focusWorkplaceHeading(); }, { once: true });
   }
@@ -3044,6 +3707,7 @@ export function mountWorkplaces({ request, navigateLayout, addRegisteredParts, f
       const token = sessionStorage.getItem(DESIGNER_ACCESS_KEY);
       if (!token) throw new Error("Требуется вход конструктора.");
       await post("/api/designer-access", { action: "check", token });
+      saveDesignerAccess(token);
     } catch {
       saveRole(null);
       saveDesignerAccess(null);
@@ -3054,5 +3718,6 @@ export function mountWorkplaces({ request, navigateLayout, addRegisteredParts, f
   })();
   else if (initialRole === "operator") void execute(() => enterRole("operator"))();
   else focusPicker();
-  return { openLayoutPart, hasPendingCadEdits: () => cadInstances().some(editor => editor.hasUnsavedChanges() || editor.isBusy()) };
+  return { openLayoutPart, downloadKitCuttingMap,
+    hasPendingCadEdits: () => cadInstances().some(editor => editor.hasUnsavedChanges() || editor.isBusy()) };
 }

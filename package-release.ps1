@@ -124,6 +124,7 @@ $files = @(
     'web-plotter/static/OpenGostTypeB-Regular.ttf',
     'web-plotter/static/OpenGost-OFL.txt',
     'web-plotter/static/designer-cad.js',
+    'web-plotter/static/cad-developers.js',
     'web-plotter/static/designer-3d.css',
     'web-plotter/static/designer-3d.js',
     'web-plotter/static/designer-3d-magnet.js',

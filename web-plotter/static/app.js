@@ -132,6 +132,9 @@ let napPreviewOriginal = null;
 let napChangePending = false;
 let pathBoxes = [];
 let drawingParts = new Map();
+let drawingPartPairs = {};
+const standalonePairsById = new Map();
+const collapsedPartPairs = new Set();
 const partLegendRows = new Map();
 const partLegendProducts = new Map();
 let readOnlyLabelKeys = null;
@@ -2063,6 +2066,7 @@ function indexDrawingParts() {
     part.name ||= path.partName;
     part.product ||= path.productName;
     part.displayNumber ||= path.partDisplayNumber;
+    part.registryId ||= path.registryPartId;
     part.box.minX = Math.min(part.box.minX, box.minX);
     part.box.minY = Math.min(part.box.minY, box.minY);
     part.box.maxX = Math.max(part.box.maxX, box.maxX);
@@ -2312,13 +2316,15 @@ function identifyDrawingParts() {
         }
       }
       if (numbered.some((path) => !path)) throw new Error("Сервер вернул неполный список деталей.");
+      const needsSave = !kitLayout() || numbered.some((path, index) => path.partNumber !== paths[index].partNumber
+        || path.partRotation !== paths[index].partRotation || Boolean(path.notch) !== Boolean(paths[index].notch));
       placed = numbered;
       indexDrawingParts();
       selection = expandToWholeParts(selection);
       refreshPlacementWarnings();
       resetCutPlan({ keepView: true });
       updateSelection();
-      scheduleWorkspaceSave();
+      if (needsSave) scheduleWorkspaceSave();
     } finally {
       if (partDiscovery === request) {
         partDiscovery = null;
@@ -2394,11 +2400,62 @@ function partLabelPrintButton(part) {
   button.setAttribute("aria-haspopup", "dialog");
   const icon = element("svg", { class: "icon", "aria-hidden": "true" });
   icon.append(element("use", { href: "#i-printer" }));
-  button.append(icon, document.createTextNode("Отправить на печать"));
+  button.append(icon, document.createTextNode("Бирка"));
   button.onclick = async () => {
     if (labelStation && layoutVisible()) await labelStation.printPart(legendLabelKey(part), display);
   };
   return button;
+}
+
+function partLegendPairs(part, locations) {
+  if (managedCut) return drawingPartPairs[part.number] ?? [];
+  return (standalonePairsById.get(part.registryId) ?? []).map(pair => ({
+    ...pair, locations: locations.get(pair.id) ?? [], outside: !locations.has(pair.id),
+  }));
+}
+
+function partLegendElement(tag, className, text = "") {
+  const node = document.createElement(tag);
+  node.className = className;
+  node.textContent = text;
+  return node;
+}
+
+function renderPartPairList(part, pairs) {
+  const details = partLegendElement("details", "part-legend-pairs");
+  details.open = !collapsedPartPairs.has(part.number);
+  details.addEventListener("toggle", () => {
+    if (!details.isConnected) return;
+    if (details.open) collapsedPartPairs.delete(part.number);
+    else collapsedPartPairs.add(part.number);
+  });
+  const summary = document.createElement("summary");
+  summary.setAttribute("aria-label", `Сшить с · ${partNumberLabel(part)} ${part.name ?? ""} · ${pairs.length}`.trim());
+  const heading = partLegendElement("span", "part-legend-pair-heading", "Сшить с");
+  const count = partLegendElement("span", "part-legend-pair-count", String(pairs.length));
+  const chevron = element("svg", { class: "icon", "aria-hidden": "true" });
+  chevron.append(element("use", { href: "#i-chevron-down" }));
+  summary.append(heading, count, chevron);
+  const list = partLegendElement("ul", "part-legend-partners");
+  for (const pair of pairs) {
+    const item = partLegendElement("li", "part-legend-partner");
+    item.append(partLegendElement("strong", "part-legend-partner-name", pair.name));
+    if (pair.outside) {
+      item.append(partLegendElement("span", "part-legend-outside", managedCut?.id ? "Вне наряда" : "Вне раскладки"));
+    } else {
+      const locations = partLegendElement("ul", "part-legend-pair-locations");
+      for (const { fabric, number } of pair.locations) {
+        const location = partLegendElement("li", "part-legend-pair-location");
+        location.append(partLegendElement("span", "part-legend-reference", `№${number}`));
+        if (fabric) location.append(partLegendElement("span", "part-legend-fabric", fabric));
+        locations.append(location);
+      }
+      item.append(locations);
+    }
+    list.append(item);
+  }
+  details.append(summary, list);
+  return details;
 }
 
 function renderPartLegend() {
@@ -2408,6 +2465,14 @@ function renderPartLegend() {
   const query = partLegendSearch.value.trim().toLocaleLowerCase().replace(/^[№#]\s*/, "");
   const partsByProduct = new Map();
   const displayBase = (part) => part.displayNumber ? Number.parseInt(part.displayNumber, 10) : part.number;
+  const locations = new Map();
+  if (!managedCut) for (const part of drawingParts.values()) {
+    if (!part.registryId || !part.activeBox) continue;
+    if (!locations.has(part.registryId)) locations.set(part.registryId, []);
+    const positions = locations.get(part.registryId);
+    const number = displayBase(part);
+    if (!positions.some(position => position.number === number)) positions.push({ number });
+  }
   for (const part of [...drawingParts.values()].sort((a, b) => displayBase(a) - displayBase(b) || a.number - b.number)) {
     const product = part.product || "";
     if (!partsByProduct.has(product)) partsByProduct.set(product, []);
@@ -2415,8 +2480,10 @@ function renderPartLegend() {
   }
   const lists = document.createDocumentFragment();
   for (const [product, parts] of partsByProduct) {
+    const pairsByPart = new Map(parts.map(part => [part.number, partLegendPairs(part, locations)]));
     const visible = parts.filter((part) => !query ||
-      `${part.displayNumber ?? part.number} ${part.name || ""} ${product}`.toLocaleLowerCase().includes(query));
+      `${part.displayNumber ?? part.number} ${part.name || ""} ${product} ${pairsByPart.get(part.number).map(pair => pair.name).join(" ")}`
+        .toLocaleLowerCase().includes(query));
     if (!visible.length) continue;
     const list = document.createElement("ul");
     const addButton = () => {
@@ -2436,15 +2503,22 @@ function renderPartLegend() {
     }
     for (const part of visible) {
       const button = addButton();
+      button.className = "part-legend-part";
       const number = document.createElement("strong");
       number.className = "part-legend-number";
       number.textContent = partNumberLabel(part);
-      button.append(number);
-      if (part.name) button.append(document.createTextNode(part.name));
+      const name = partLegendElement("span", "part-legend-part-name", part.name || "Деталь");
+      button.append(number, name);
       button.onclick = () => selectLegendParts([part]);
+      const row = button.parentElement;
+      row.className = "part-legend-row";
       if (managedCut?.id && ["operator", "demo"].includes(managedCut.mode) && part.indices.some(i => !placed[i].notch)) {
-        button.parentElement.className = "part-legend-row";
         button.after(partLabelPrintButton(part));
+      }
+      const pairs = pairsByPart.get(part.number);
+      if (pairs.length) {
+        row.classList.add("has-pairs");
+        row.append(renderPartPairList(part, pairs));
       }
       partLegendRows.set(part.number, button);
     }
@@ -3298,11 +3372,14 @@ function persistWorkspace() {
 
 function renderKitSave() {
   const button = $("kit-layout-save");
+  const pdf = $("kit-layout-pdf");
   const visible = kitLayout() && layoutVisible();
   updateControl(button, "hidden", !visible);
+  const saved = visible && managedCut.saved && workspaceChange === workspaceSaved;
+  updateControl(pdf, "hidden", !saved || workspaceRevision === null || managedCut.quantity !== 1);
+  updateControl(pdf, "disabled", busy());
   if (!visible) return;
   const saving = pendingCommand === "save-kit-layout";
-  const saved = managedCut.saved && workspaceChange === workspaceSaved;
   updateText(button, saving ? "Сохраняем…" : saved ? "Раскладка сохранена" : "Сохранить раскладку");
   updateControl(button, "disabled", saved || busy() || drawingLocked() || workspaceRevision === null || !drawingPartsReady);
 }
@@ -3318,10 +3395,34 @@ async function saveKitLayout() {
   }
 }
 
+async function downloadKitLayoutPdf() {
+  const button = $("kit-layout-pdf");
+  if (button.hidden || button.disabled || !workplaces || !kitLayout()) return;
+  const { kitId: id, widthMm } = managedCut;
+  const revision = workspaceRevision;
+  setSaveError();
+  setPending("download-kit-layout-pdf");
+  try {
+    await workplaces.downloadKitCuttingMap({ id, widthMm, revision });
+  } catch (error) {
+    setSaveError(messageFrom(error));
+  } finally {
+    setPending(null);
+  }
+}
+
 function applyWorkspace(response) {
   workspaceRevision = response.revision;
   workspaceChange = workspaceSaved = 0;
   const saved = response.workspace;
+  drawingPartPairs = response.partPairs ?? {};
+  standalonePairsById.clear();
+  collapsedPartPairs.clear();
+  if (!managedCut) for (const path of saved?.paths ?? []) {
+    if (path.registryPartId && drawingPartPairs[path.partNumber]) {
+      standalonePairsById.set(path.registryPartId, drawingPartPairs[path.partNumber]);
+    }
+  }
   sharedWorkspaceView = saved?.view ?? null;
   const viewKey = workspaceViewStorageKey();
   // Open a finished layout at working scale. Its author's saved overview may span a whole roll.
@@ -5076,6 +5177,7 @@ $("file-input").addEventListener("change", (event) => void loadDrawing(event.tar
 $("toast-close").addEventListener("click", () => { $("toast").hidden = true; });
 $("new-cut-button").addEventListener("click", openNewCutDialog);
 $("kit-layout-save").addEventListener("click", () => void saveKitLayout());
+$("kit-layout-pdf").addEventListener("click", () => void downloadKitLayoutPdf());
 $("app-update").addEventListener("click", () => void applyAppUpdate());
 $("release-notes-button").addEventListener("click", () => void openReleaseNotes());
 $("release-notes-dialog").addEventListener("close", () => {
@@ -6547,7 +6649,7 @@ async function navigateLayout(next, { resume = false } = {}) {
   }
 }
 
-function addRegisteredParts(paths) {
+function addRegisteredParts(paths, pairs = {}) {
   if (!layoutVisible() || layoutPreparation() || drawingLocked() || !paths.length) {
     throw new Error("Откройте рабочий стол раскроя для добавления деталей.");
   }
@@ -6566,6 +6668,10 @@ function addRegisteredParts(paths) {
   for (const contours of groups.values()) {
     const box = bounds(contours);
     number++;
+    const original = contours[0];
+    if (!managedCut && original.registryPartId) {
+      standalonePairsById.set(original.registryPartId, pairs[original.partNumber] ?? []);
+    }
     for (const path of contours) {
       const moved = { ...translatePath(path, x - box.minX, margin - box.minY), partNumber: number };
       if (path.partDisplayNumber) {

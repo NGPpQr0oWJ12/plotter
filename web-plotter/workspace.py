@@ -14,7 +14,7 @@ VERSION = 1
 MAX_REVISION = (1 << 53) - 1  # Exactly representable by the browser.
 # Includes 50,000 contour layer names and 250,000 points at the CAD limits.
 MAX_WORKSPACE_BYTES = 96 * 1024 * 1024
-PART_LABEL_FIELDS = ("partName", "productName", "partDisplayNumber")
+PART_LABEL_FIELDS = ("partName", "productName", "partDisplayNumber", "registryPartId")
 WORKSPACE_REVISION_CONFLICT = "workspace_revision_conflict"
 WORKSPACE_REVISION_MESSAGE = "Рабочая область изменилась в другой вкладке. Обновите страницу."
 
@@ -58,6 +58,10 @@ def part_path_labels(path):
             if (path.get("partNumber") is None or not isinstance(label, str)
                     or not re.fullmatch(r"[1-9][0-9]{0,15}(?:/[1-9][0-9]{0,15})?", label)):
                 raise ValueError("Неверное обозначение детали в раскладке.")
+        elif field == "registryPartId":
+            if (path.get("partNumber") is None or not isinstance(label, str)
+                    or not re.fullmatch(r"[0-9a-f]{32}", label)):
+                raise ValueError("Неверный идентификатор детали реестра.")
         elif (path.get("partNumber") is None or not _text(label, 255) or not label.strip()
               or any(ord(character) < 32 for character in label)):
             raise ValueError("Неверное название детали или изделия в раскладке.")

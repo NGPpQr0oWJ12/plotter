@@ -53,7 +53,8 @@ from nesting import MAX_PART_NUMBER, NestingFitError, annotate_notches, identify
 from order_analysis import analysis_period, order_analysis
 from panel_diagnostics import compare_panel_samples
 from panel_readback import PanelReadback
-from production_store import RECORD_REVISION_MESSAGE, ProductionStore, RecordNotFound, key, verify_arrangement
+from production_store import (MAX_ORDER_PRODUCT_DRAWING_BYTES, ORDER_PRODUCT_DRAWING_FORMATS, RECORD_REVISION_MESSAGE,
+                              ProductionStore, RecordNotFound, key, verify_arrangement)
 from registry_archive import (MAX_REGISTRY_ARCHIVE, RAR_MIME, RAR_SIGNATURE, RegistryArchiveTooLarge,
                               read_registry_archive, write_registry_archive)
 from run_monitor import timestamp
@@ -107,6 +108,7 @@ MIME = {
     "/labels.css": ("labels.css", "text/css; charset=utf-8"),
     "/confirm-action.js": ("confirm-action.js", "text/javascript; charset=utf-8"),
     "/workplaces.css": ("workplaces.css", "text/css; charset=utf-8"),
+    "/cad-developers.js": ("cad-developers.js", "text/javascript; charset=utf-8"),
     "/designer-cad.js": ("designer-cad.js", "text/javascript; charset=utf-8"),
     "/designer-shortcuts.js": ("designer-shortcuts.js", "text/javascript; charset=utf-8"),
     "/designer-cad.css": ("designer-cad.css", "text/css; charset=utf-8"),
@@ -236,7 +238,7 @@ class CompanionWorkspace:
             data["workspace"] = validate_workspace(data["workspace"])
         return data
 
-    def production_request(self, endpoint, payload=None, *, raw=None, pdf=False, rar=False):
+    def production_request(self, endpoint, payload=None, *, raw=None, pdf=False, rar=False, image=False, authorization=None):
         request = Request(self.origin + endpoint)
         if payload is not None:
             body = json.dumps(payload, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode("utf-8")
@@ -245,14 +247,24 @@ class CompanionWorkspace:
             request = Request(request.full_url, body, {"Content-Type": "application/json", "Origin": self.origin})
         elif raw is not None:
             request = Request(request.full_url, raw, {"Content-Type": "application/octet-stream", "Origin": self.origin})
+        if authorization is not None:
+            request.add_unredirected_header("Authorization", authorization)
         binary = ("application/pdf", b"%PDF-") if pdf else (RAR_MIME, RAR_SIGNATURE) if rar else None
         maximum = MAX_REGISTRY_ARCHIVE if rar else MAX_WORKSPACE_BYTES
+        if image:
+            maximum = MAX_ORDER_PRODUCT_DRAWING_BYTES
         try:
-            with self.opener.open(request, timeout=90 if raw is not None or binary else 30 if payload is not None else 10) as response:
+            with self.opener.open(request, timeout=90 if raw is not None or binary or image else
+                                  30 if payload is not None else 10) as response:
                 contents = response.read(maximum + 1)
-                content_type = response.headers.get_content_type() if binary else None
+                content_type = response.headers.get_content_type() if binary or image else None
             if len(contents) > maximum:
                 raise ValueError("Workspace too large")
+            if image:
+                image_format = ORDER_PRODUCT_DRAWING_FORMATS.get(content_type)
+                if image_format is None or not contents.startswith(image_format[1]):
+                    raise ValueError("Invalid product image response")
+                return contents, content_type
             if binary:
                 mime, signature = binary
                 if content_type != mime or not contents.startswith(signature):
@@ -261,7 +273,7 @@ class CompanionWorkspace:
             return json.loads(contents)
         except HTTPError as error:
             with error:
-                designer_access_error = endpoint == "/api/designer-access" and error.code in (401, 403, 429, 503)
+                designer_access_error = endpoint in ("/api/designer-access", "/api/cad-developers") and error.code in (401, 403, 429, 503)
                 if error.code in (400, 404, 409, 413, 415, 422) or designer_access_error:
                     try:
                         response = json.loads(error.read(4096))
@@ -1867,12 +1879,18 @@ class Handler(BaseHTTPRequestHandler):
         elif path == "/api/workspace":
             result = (self.plotter.read_production(self.demo_cut_scope, "demo") if self.demo_cut_scope
                       else self.plotter.workspace.read())
+            if not self.demo_cut_scope and not self.server.local_companion_ui:
+                pairs = self.server.production.standalone_workspace_part_pairs(result.get("workspace"))
+                if pairs:
+                    result["partPairs"] = pairs
             self.json_response(result)
         elif path == "/api/label-templates":
             self.json_response(self.server.workspace.production_request(path) if self.server.local_companion_ui
                                else self.server.labels.templates())
         elif path == "/api/label-printers":
             self.direct_label_command(path)
+        elif path == "/api/cad-developers":
+            self.manage_cad_developers(path)
         elif path == "/api/cad/3d/fit":
             self.require_sketchup_design()
             identifier = parse_qs(query, max_num_fields=2).get("id", [""])[0]
@@ -1893,6 +1911,10 @@ class Handler(BaseHTTPRequestHandler):
             self.get_registry_backup()
         elif path == "/api/sewing-map.pdf":
             self.get_sewing_pdf(query)
+        elif path == "/api/order-product-drawing":
+            self.get_order_product_drawing(query)
+        elif path == "/api/kit-cutting-map.pdf":
+            self.get_kit_cutting_pdf(query)
         elif path == "/api/part-preview.svg":
             self.get_part_preview(query)
         elif path == "/api/reachability":
@@ -1980,6 +2002,8 @@ class Handler(BaseHTTPRequestHandler):
             result = (self.server.workspace.production_request(path, data) if self.server.local_companion_ui
                       else self.server.designer_access(data))
             self.json_response(result)
+        elif path == "/api/cad-developers":
+            self.manage_cad_developers(path)
         elif path in ("/api/import", "/api/cad/import"):
             name = parse_qs(query, max_num_fields=4).get("filename", [""])[0]
             if not name or len(name) > 255 or re.search(r"[/\\\x00-\x1f]", name):
@@ -2351,6 +2375,9 @@ class Handler(BaseHTTPRequestHandler):
 
     def get_sewing_pdf(self, query):
         params = {key: values[0] for key, values in parse_qs(query, max_num_fields=4).items()}
+        style = params.get("style", "1")
+        if style not in ("1", "2"):
+            raise ValueError("Выберите стиль 1 или 2 для карты пошива.")
         if self.server.local_companion_ui:
             contents = self.server.workspace.production_request("/api/sewing-map.pdf?" + urlencode(params), pdf=True)
             title = "Карта пошива"
@@ -2359,22 +2386,69 @@ class Handler(BaseHTTPRequestHandler):
             from sewing_pdf import render_sewing_pdf
 
             store = self.server.production
+            include_product_drawing = style == "2"
             with request_lock(self.server.sewing_pdf_lock, "Дождитесь построения карты пошива."):
                 if params.get("kitId"):
                     width = float(params["widthMm"]) if "widthMm" in params else None
                     data = kit_document(store, params["kitId"], int(params.get("quantity", 1)), width)
                 elif params.get("cutId"):
-                    data = cut_document(store, params["cutId"], params.get("mode", "operator"))
+                    data = cut_document(store, params["cutId"], params.get("mode", "operator"),
+                                        include_product_drawing=include_product_drawing)
+                elif params.get("orderId"):
+                    from sewing_document import order_document
+
+                    data = order_document(store, params["orderId"], params.get("mode", "operator"),
+                                          include_product_drawing=include_product_drawing)
                 elif params.get("workspace") == "1":
                     data = standalone_document(store, self.plotter.workspace.read()["workspace"])
                 else:
-                    raise ValueError("Выберите комплект или раскрой для карты пошива.")
+                    raise ValueError("Выберите комплект, наряд или раскрой для карты пошива.")
                 name, parts, context, layout = data
                 title = "Карта пошива · " + name
-                contents = render_sewing_pdf(name, parts, context=context, workspace=layout)
+                contents = render_sewing_pdf(name, parts, context=context, workspace=layout, style=int(style))
                 if len(contents) > MAX_WORKSPACE_BYTES:
                     raise ValueError("Карта пошива слишком велика. Скачайте её для меньшего количества комплектов.")
         self.response_headers(len(contents), "application/pdf", HTTPStatus.OK, title + ".pdf", "sewing-map.pdf")
+        self.wfile.write(contents)
+
+    def get_order_product_drawing(self, query):
+        params = {key_name: values[0] for key_name, values in parse_qs(query, max_num_fields=2).items()}
+        identifier = key(params.get("id"))
+        if self.server.local_companion_ui:
+            contents, content_type = self.server.workspace.production_request(
+                "/api/order-product-drawing?" + urlencode(params), image=True)
+        else:
+            drawing = self.server.production.order_product_drawing(identifier, published_only=params.get("published") == "1")
+            if drawing is None:
+                raise RecordNotFound("Изображение готового изделия не добавлено.")
+            contents, content_type = drawing["data"], drawing["contentType"]
+        self.respond(contents, content_type)
+
+    def get_kit_cutting_pdf(self, query):
+        params = {key: values[0] for key, values in parse_qs(query, max_num_fields=3).items()}
+        if params.keys() - {"id", "widthMm", "revision"}:
+            raise ValueError("Выберите сохранённую раскладку на один комплект.")
+        try:
+            width = float(params.get("widthMm", ""))
+            revision = int(params["revision"]) if "revision" in params else None
+        except ValueError as error:
+            raise ValueError("Укажите ширину и редакцию сохранённой раскладки.") from error
+        if revision is not None and not 1 <= revision <= MAX_REVISION:
+            raise ValueError("Некорректная редакция сохранённой раскладки.")
+        title = "Карта раскроя"
+        if self.server.local_companion_ui:
+            contents = self.server.workspace.production_request("/api/kit-cutting-map.pdf?" + urlencode(params), pdf=True)
+        else:
+            from sewing_document import kit_cutting_document
+            from sewing_pdf import render_kit_cutting_pdf
+
+            with request_lock(self.server.sewing_pdf_lock, "Дождитесь построения карты раскроя."):
+                name, parts, context, layout = kit_cutting_document(self.server.production, params.get("id"), width, revision)
+                contents = render_kit_cutting_pdf(name, parts, context=context, workspace=layout)
+                title += " · " + name
+                if len(contents) > MAX_WORKSPACE_BYTES:
+                    raise ValueError("Карта раскроя слишком велика для скачивания.")
+        self.response_headers(len(contents), "application/pdf", HTTPStatus.OK, title + ".pdf", "kit-cutting-map.pdf")
         self.wfile.write(contents)
 
     def get_part_preview(self, query):
@@ -2411,6 +2485,22 @@ class Handler(BaseHTTPRequestHandler):
                 result = self.server.production.restore_registry(read_registry_archive(contents))
         self.json_response(result)
 
+    def manage_cad_developers(self, path):
+        authorization = self.headers.get("Authorization", "")
+        scheme, _, token = authorization.partition(" ")
+        if scheme.casefold() != "bearer" or not token.strip():
+            raise RequestError("Сеанс конструктора завершён. Введите ПИН-код снова.", HTTPStatus.UNAUTHORIZED)
+        if not self.server.local_companion_ui:
+            self.server.designer_access({"action": "check", "token": token.strip()})
+        payload = self.json_body(4096) if self.command == "POST" else None
+        if self.server.local_companion_ui:
+            result = self.server.workspace.production_request(path, payload, authorization=authorization)
+        elif payload is not None:
+            result = self.server.production.update_cad_developers(payload)
+        else:
+            result = self.server.production.cad_developers()
+        self.json_response(result)
+
     def get_production(self, path, query):
         params = {key: values[0] for key, values in parse_qs(query, max_num_fields=4).items()}
         if path == "/api/operator-workspace" and params.get("mode") == "demo":
@@ -2426,6 +2516,8 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/registry":
             if params.get("mode") == "trash":
                 self.json_response(store.registry_trash())
+            elif params.get("mode") == "drawing-parts":
+                self.json_response(store.drawing_parts(params.get("id"), params.get("sourceDrawingKey")))
             elif params.get("mode") == "kit-layout":
                 try:
                     width, amount = float(params.get("widthMm", "")), int(params.get("quantity", ""))
@@ -2473,6 +2565,8 @@ class Handler(BaseHTTPRequestHandler):
         verify = self.server.verify_production_layout
         if path == "/api/registry" and action in ("save", "move"):
             result = store.save_registry(data, allow_3d=self.server.sketchup_design)
+        elif path == "/api/registry" and action == "part-pairs":
+            result = store.update_part_pairs(data)
         elif path == "/api/registry" and action == "move-selection":
             result = store.move_registry_selection(data)
         elif path == "/api/registry" and action == "copy-selection":
@@ -2492,7 +2586,7 @@ class Handler(BaseHTTPRequestHandler):
                 raise RequestError("Неверный ПИН-код корзины.", HTTPStatus.FORBIDDEN)
             result = store.purge_registry_trash(data) if action == "purge-trash" else store.empty_registry_trash()
         elif path == "/api/registry" and action == "collect":
-            result = store.collect(data.get("members"))
+            result = store.collect(data.get("members"), include_part_pairs=data.get("includePartPairs") is True)
         elif path == "/api/registry" and action == "save-kit-layout":
             result = store.save_kit_layout(data, verify)
         elif path == "/api/orders" and action == "save":

@@ -30,12 +30,14 @@ def tilt(path, angle, *, x=0, y=0):
 
 class NestingTests(unittest.TestCase):
     def test_registry_part_names_follow_numbered_parts_after_nesting(self):
+        identifier = "f" * 32
         paths = [{**rectangle(0, 0, 90, 50), "partNumber": 5, "partDisplayNumber": "6/1",
-                  "partName": "Сиденье", "productName": "Диван"},
+                  "partName": "Сиденье", "productName": "Диван", "registryPartId": identifier},
                  {**rectangle(0, 0, 30, 40), "partNumber": 7, "partName": "Вставка"}]
         result = pack(paths)["paths"]
         self.assertEqual([(p["partNumber"], p.get("partDisplayNumber"), p["partName"], p.get("productName")) for p in result],
                          [(5, "6/1", "Сиденье", "Диван"), (7, None, "Вставка", None)])
+        self.assertEqual([path.get("registryPartId") for path in result], [identifier, None])
 
     def test_omitted_and_null_fabric_length_preserve_unlimited_layout(self):
         paths = [rectangle(0, index * 160, 90, 50) for index in range(2)]

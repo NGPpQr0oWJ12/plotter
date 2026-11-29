@@ -1,12 +1,16 @@
 from base64 import b64encode
+from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 from datetime import datetime
 import gzip
+from io import BytesIO
 import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
+
+from PIL import Image
 
 from production_store import MOSCOW_TIME, ProductionStore, RecordNotFound, check_kit_geometry, verify_arrangement
 from workspace import WorkspaceConflict
@@ -54,6 +58,282 @@ class ProductionTests(unittest.TestCase):
             "vertices": [[0, 0, 0], [20, 0, 0], [0, 20, 0]], "triangles": [[0, 1, 2]],
             "faces": ["face"], "edges": [[0, 1], [1, 2], [2, 0]],
         }]}
+
+    def test_part_pairs_survive_move_copy_trash_and_backup(self):
+        part, store = self.part, self.store
+        sides = [store.save_registry({"kind": "part", "name": title, "entities": part["entities"]})
+                 for title in ("Левая боковина", "Правая боковина")]
+        other_ids = {side["id"] for side in sides}
+        store.update_part_pairs({"id": part["id"], "add": list(other_ids)})
+        self.assertEqual(set(store.registry(part["id"])["pairedPartIds"]), other_ids)
+        for side in sides:
+            self.assertEqual(store.registry(side["id"])["pairedPartIds"], [part["id"]])
+
+        with self.assertRaises(ValueError):
+            store.update_part_pairs({"id": part["id"], "add": [self.folder["id"]], "remove": [sides[0]["id"]]})
+        self.assertEqual(set(store.registry(part["id"])["pairedPartIds"]), other_ids)
+        store.update_part_pairs({"id": sides[0]["id"], "remove": [part["id"]]})
+        self.assertNotIn("pairedPartIds", store.registry(sides[0]["id"]))
+        store.update_part_pairs({"id": sides[0]["id"], "add": [part["id"]]})
+
+        moved, = store.move_registry_selection({"entries": [sides[0]], "parent": self.folder["id"]})["entries"]
+        self.assertEqual(store.registry(moved["id"])["pairedPartIds"], [part["id"]])
+        trashed = store.trash_registry(self.folder)
+        self.assertNotIn("pairedPartIds", store.registry(sides[1]["id"]))
+        store.restore_trashed_registry(trashed)
+        copied, = store.copy_registry_selection({"entries": [store.registry(self.folder["id"])], "parent": None})["entries"]
+        clones = {entry["name"]: entry for entry in store.registry()["entries"] if entry["parent"] == copied["id"]}
+        self.assertEqual(clones[part["name"]]["pairedPartIds"], [clones[moved["name"]]["id"]])
+        snapshot = store.export_registry()
+        restored = ProductionStore(store.path.with_name("pairs.sqlite3"))
+        restored.restore_registry(snapshot)
+        self.assertEqual(restored.export_registry(), snapshot)
+        restored.purge_registry_trash(restored.trash_registry(restored.registry(sides[1]["id"])))
+        self.assertEqual(restored.registry(part["id"])["pairedPartIds"], [moved["id"]])
+
+    def test_published_part_pairs_are_frozen_across_fabrics_until_republication(self):
+        store = self.store
+        side, outside = [store.save_registry({"kind": "part", "name": name, "entities": self.part["entities"]})
+                         for name in ("Боковина", "Донышко")]
+        part_id = self.part["id"]
+        store.update_part_pairs({"id": part_id, "add": [side["id"], outside["id"]]})
+        front = self.add_cut("Основная ткань")
+        order = store.save_cut({"action": "save-cut", "orderId": self.order["id"], "orderRevision": self.order["revision"],
+                                "name": "Подкладка", "widthMm": 1500, "members": [self.member(side)]})
+        back = order["cutId"]
+        self.arrange(front)
+        self.arrange(back)
+        design = store.workspace(front, "design")
+        pairs = {pair["name"]: pair for pair in design["partPairs"][1]}
+        self.assertEqual(pairs["Боковина"]["locations"], [{"fabric": "Подкладка", "number": "2"}])
+        self.assertTrue(pairs["Донышко"]["outside"])
+        issued = store.publish_order(order, verify_arrangement)
+        before = store.workspace(front, "operator")
+        self.assertEqual(before["partPairs"], design["partPairs"])
+        store.update_part_pairs({"id": part_id, "remove": [side["id"], outside["id"]]})
+        self.assertEqual(store.workspace(front, "operator"), before)
+        reopened = store.reopen_order(issued)
+        self.assertNotIn("partPairs", store.workspace(front, "design"))
+        store.publish_order(reopened, verify_arrangement)
+        after = store.workspace(front, "operator")
+        self.assertNotIn("partPairs", after)
+        self.assertEqual(after["cutRevision"], before["cutRevision"])
+        self.assertEqual(after["workspace"], before["workspace"])
+
+    def test_legacy_layout_does_not_assign_pair_to_an_ambiguous_part(self):
+        store = self.store
+        part = self.part
+        twin = store.save_registry({"kind": "part", "name": part["name"], "entities": part["entities"]})
+        side = store.save_registry({"kind": "part", "name": "Боковина", "entities": part["entities"]})
+        store.update_part_pairs({"id": part["id"], "add": [side["id"]]})
+        order = store.save_cut({"action": "save-cut", "orderId": self.order["id"],
+                                "orderRevision": self.order["revision"], "name": "Ткань", "widthMm": 1500,
+                                "members": [self.member(part), self.member(twin)]})
+        cut = order["cutId"]
+        self.arrange(cut)
+        self.assertIn("partPairs", store.workspace(cut, "design"))
+        with store.connect(write=True) as db:
+            db.execute("UPDATE cuts SET data=json_remove(data, '$.partRegistryIds') WHERE id=?", (cut,))
+        self.assertNotIn("partPairs", store.workspace(cut, "design"))
+        store.publish_order(order, verify_arrangement)
+        self.assertNotIn("partPairs", store.workspace(cut, "operator"))
+
+    def test_shared_cad_developers_are_atomic_and_survive_database_backup(self):
+        self.assertEqual(self.store.cad_developers(), {"names": [], "defaultName": ""})
+        update = self.store.update_cad_developers
+        self.assertEqual(update({"action": "remember", "name": "  Анна  "}),
+                         {"names": ["Анна"], "defaultName": ""})
+        self.assertEqual(update({"action": "set-default", "name": "АННА"}),
+                         {"names": ["Анна"], "defaultName": "Анна"})
+        part = self.store.save_registry({**self.part, "partLegend": {"developer": "Анна"}})
+        removed = update({"action": "remove", "name": "анна"})
+        self.assertEqual(removed, {"names": [], "defaultName": ""})
+        self.store.save_registry({**part, "name": "Переименовано"})
+        self.assertEqual(self.store.registry(part["id"])["partLegend"]["developer"], "Анна")
+        self.assertEqual(self.store.cad_developers(), removed)
+        self.assertEqual(update({"action": "set-default", "name": "Борис"}),
+                         {"names": ["Борис"], "defaultName": "Борис"})
+        self.assertEqual(update({"action": "set-default", "name": " "}),
+                         {"names": ["Борис"], "defaultName": ""})
+
+        developers = [f"Разработчик {index:02}" for index in range(24)]
+        with ThreadPoolExecutor(max_workers=8) as workers:
+            list(workers.map(lambda developer: update({"action": "remember", "name": developer}), developers))
+        expected = {"names": ["Борис", *developers], "defaultName": ""}
+        target = ProductionStore(self.store.path.with_name("developers-backup.sqlite3"))
+        self.assertEqual(ProductionStore(self.store.path).cad_developers(), expected)
+        self.store.backup(target.path)
+        self.assertEqual(target.cad_developers(), expected)
+        target.restore_registry(self.store.export_registry())
+        self.assertEqual(target.cad_developers(), expected)
+        for action, value in (("remember", " "), ("remove", ""), ("set-default", None), ("remember", "bad\nname")):
+            with self.subTest(action=action), self.assertRaises(ValueError):
+                update({"action": action, "name": value})
+
+    def test_cad_developers_seed_only_once_from_active_part_signatures(self):
+        payload = {"kind": "part", "name": "Деталь", "entities": self.part["entities"]}
+        with patch("production_store.utc_now", return_value="2026-11-25T10:03:00.000Z"):
+            self.store.save_registry({**payload, "parent": self.folder["id"], "partLegend": {"developer": "Анна"}})
+        with patch("production_store.utc_now", return_value="2026-11-26T10:03:00.000Z"):
+            for developer in ("АННА", "Из корзины", ""):
+                part = self.store.save_registry({**payload, "partLegend": {"developer": developer}})
+                if developer == "Из корзины":
+                    self.store.trash_registry(part)
+        snapshot = self.store.export_registry()
+        self.assertEqual(self.store.cad_developers(), {"names": ["Анна"], "defaultName": ""})
+        self.store.update_cad_developers({"action": "remove", "name": "АННА"})
+        self.store.restore_registry(snapshot)
+        self.assertEqual(ProductionStore(self.store.path).cad_developers(), {"names": [], "defaultName": ""})
+
+        initialized = ProductionStore(self.store.path.with_name("already-initialized.sqlite3"))
+        self.assertEqual(initialized.cad_developers(), {"names": [], "defaultName": ""})
+        initialized.restore_registry(snapshot)
+        self.assertEqual(initialized.cad_developers(), {"names": [], "defaultName": ""})
+        fresh = ProductionStore(self.store.path.with_name("fresh.sqlite3"))
+        fresh.restore_registry(snapshot)
+        self.assertEqual(fresh.cad_developers(), {"names": ["Анна"], "defaultName": ""})
+
+    def test_draft_source_links_parts_without_creating_drawing_and_survives_registry_changes(self):
+        draft_key = "a" * 32
+        contour = self.part["entities"][0]
+        part = self.store.save_registry({"kind": "part", "name": "Из черновика", "entities": [contour],
+                                         "pattern": {"id": "pattern", "number": "1", "name": "Деталь"},
+                                         "sourceDrawingKey": draft_key, "sourceEntityIds": [contour["id"]]})
+        self.assertEqual(part["sourceEntityIds"], [contour["id"]])
+        summaries = {item["id"]: item for item in self.store.registry()["entries"]}
+        self.assertNotIn("drawing", [item["kind"] for item in summaries.values()])
+        self.assertEqual(summaries[part["id"]]["sourceDrawingKey"], draft_key)
+        self.assertEqual(self.store.drawing_parts(source_key=draft_key)["entries"][0]["id"], part["id"])
+        payload = {"kind": "drawing", "name": "Источник", "entities": [contour], "sourceDrawingKey": draft_key}
+        drawing = self.store.save_registry(payload)
+        self.assertEqual(drawing["sourceDrawingKey"], draft_key)
+        with self.assertRaises(WorkspaceConflict):
+            self.store.save_registry(payload)
+        with self.assertRaises(WorkspaceConflict):
+            self.store.save_registry({**part, "sourceDrawingKey": "b" * 32})
+
+        self.store.move_registry_selection({"entries": [drawing, part], "parent": self.folder["id"]})
+        part = self.store.registry(part["id"])
+        revised_id = "changed-source-contour"
+        part = self.store.save_registry({**part, "sourceEntityIds": [revised_id]})
+        self.store.save_registry({"id": part["id"], "revision": part["revision"], "parent": None,
+                                  "kind": "part", "name": "Новое название", "entities": [contour]})
+        entries = self.store.drawing_parts(drawing["id"])["entries"]
+        self.assertEqual([(entry["id"], entry["name"], entry["parent"], entry["sourceEntityIds"]) for entry in entries],
+                         [(part["id"], "Новое название", None, [revised_id])])
+        trashed = self.store.trash_registry(entries[0])
+        self.assertEqual(self.store.drawing_parts(drawing["id"]), {"entries": []})
+        self.store.restore_trashed_registry(trashed)
+        target = ProductionStore(self.store.path.with_name("restored-sources.sqlite3"))
+        target.restore_registry(self.store.export_registry())
+        self.assertEqual(target.drawing_parts(drawing["id"])["entries"], self.store.drawing_parts(drawing["id"])["entries"])
+
+    def test_main_drawing_developer_persists_without_changing_linked_part_signature(self):
+        self.store.update_cad_developers({"action": "set-default", "name": "Из справочника"})
+        contour = self.part["entities"][0]
+        payload = {"kind": "drawing", "name": "Исходник", "entities": [contour], "sourceDrawingKey": "d" * 32}
+        drawing = self.store.save_registry(payload)
+        self.assertNotIn("developer", drawing)
+        drawing = self.store.save_registry({**drawing, "developer": "  Анна  "})
+        self.assertEqual(drawing["developer"], "Анна")
+        part = self.store.save_registry({"kind": "part", "name": "Деталь", "entities": [contour],
+                                         "sourceDrawingKey": payload["sourceDrawingKey"], "sourceEntityIds": [contour["id"]],
+                                         "partLegend": {"developer": "Борис"}})
+        for invalid in (None, "Имя\n", "А" * 256):
+            with self.subTest(developer=invalid), self.assertRaises(ValueError):
+                self.store.save_registry({**drawing, "developer": invalid})
+        revised = self.store.save_registry({**payload, "id": drawing["id"], "revision": drawing["revision"]})
+        self.assertEqual(revised["developer"], "Анна")
+        renamed = self.store.rename_registry({**revised, "name": "Другой исходник"})
+        moved = self.store.save_registry({**renamed, "action": "move", "parent": self.folder["id"]})
+        self.assertEqual(moved["developer"], "Анна")
+        self.assertEqual(self.store.drawing_parts(moved["id"])["entries"][0]["id"], part["id"])
+        copied, = self.store.copy_registry_selection({"entries": [moved], "parent": None})["entries"]
+        self.assertEqual(self.store.registry(copied["id"])["developer"], "Анна")
+        self.assertEqual(self.store.registry(part["id"])["partLegend"]["developer"], "Борис")
+        cleared = self.store.save_registry({**moved, "developer": ""})
+        self.assertEqual(cleared["developer"], "")
+        target = ProductionStore(self.store.path.with_name("restored-drawing-developer.sqlite3"))
+        target.restore_registry(self.store.export_registry())
+        self.assertEqual(target.registry(drawing["id"])["developer"], "")
+        self.assertEqual(target.registry(copied["id"])["developer"], "Анна")
+        self.assertEqual(target.drawing_parts(drawing["id"])["entries"][0]["id"], part["id"])
+        self.assertEqual(target.registry(part["id"])["partLegend"]["developer"], "Борис")
+
+    def test_legacy_sources_require_unique_same_folder_ids_and_translated_geometry(self):
+        contour = {**self.part["entities"][0], "id": "legacy-contour"}
+        original = {**contour, "reference": True,
+                    "points": [[x + 45, y - 10] for x, y in contour["points"]]}
+        part = self.store.save_registry({"kind": "part", "name": "Из источника", "parent": self.folder["id"],
+                                         "entities": [contour]})
+        main = self.store.save_registry({"kind": "drawing", "name": "Источник", "parent": self.folder["id"],
+                                         "entities": [original]})
+        different = {**contour, "points": [[x * 2, y] for x, y in contour["points"]]}
+        self.store.save_registry({"kind": "part", "name": "Те же ID, другая геометрия", "parent": self.folder["id"],
+                                  "entities": [different]})
+        self.store.save_registry({"kind": "part", "name": "Другая папка", "entities": [contour]})
+        linked, = self.store.drawing_parts(main["id"])["entries"]
+        self.assertEqual((linked["id"], linked["sourceEntityIds"]), (part["id"], [contour["id"]]))
+        self.assertNotIn("sourceDrawingKey", self.store.registry(part["id"]))
+
+        self.store.move_registry_selection({"entries": [main], "parent": self.model["id"]})
+        main = self.store.registry(main["id"])
+        self.store.save_registry({**main, "entities": [different]})
+        self.assertEqual(self.store.drawing_parts(main["id"])["entries"], [linked])
+        self.assertEqual(self.store.registry(part["id"])["sourceDrawingKey"], main["id"])
+
+    def test_copy_remaps_links_and_a_legacy_part_does_not_choose_an_ambiguous_drawing(self):
+        contour = self.part["entities"][0]
+        drawing = {"kind": "drawing", "name": "Источник", "parent": self.model["id"], "entities": [contour]}
+        first = self.store.save_registry(drawing)
+        second = self.store.save_registry(drawing)
+        legacy = self.store.save_registry({"kind": "part", "name": "Неоднозначная", "parent": self.model["id"],
+                                           "entities": [contour]})
+        self.assertEqual(self.store.drawing_parts(first["id"]), {"entries": []})
+        self.assertEqual(self.store.drawing_parts(second["id"]), {"entries": []})
+
+        part = self.store.save_registry({**legacy, "sourceDrawingKey": first["id"], "sourceEntityIds": [contour["id"]]})
+        copied_drawing, copied_part = self.store.copy_registry_selection({"entries": [first, part], "parent": None})["entries"]
+        self.assertEqual([entry["id"] for entry in self.store.drawing_parts(copied_drawing["id"])["entries"]], [copied_part["id"]])
+        self.assertEqual([entry["id"] for entry in self.store.drawing_parts(first["id"])["entries"]], [part["id"]])
+
+    def test_legacy_links_cover_nested_product_folders_and_survive_folder_move(self):
+        contour = {**self.part["entities"][0], "id": "legacy-nested"}
+        master_folder = self.store.save_registry({"kind": "folder", "name": "Исходники", "parent": self.model["id"]})
+        detail_folder = self.store.save_registry({"kind": "folder", "name": "Детали", "parent": self.folder["id"]})
+        main = self.store.save_registry({"kind": "drawing", "name": "Источник", "parent": master_folder["id"],
+                                         "entities": [{**contour, "reference": True}]})
+        part = self.store.save_registry({"kind": "part", "name": "Деталь", "parent": detail_folder["id"],
+                                         "entities": [contour]})
+        before, = self.store.drawing_parts(main["id"])["entries"]
+        self.assertEqual((before["id"], before["sourceEntityIds"]), (part["id"], ["legacy-nested"]))
+        self.assertNotIn("sourceDrawingKey", self.store.registry(part["id"]))
+        self.store.move_registry_selection({"entries": [detail_folder], "parent": None})
+        self.assertEqual(self.store.registry(part["id"])["sourceDrawingKey"], main["id"])
+        self.assertEqual(self.store.drawing_parts(main["id"])["entries"], [before])
+
+    def test_legacy_regenerated_ids_use_unique_congruent_outline_and_current_drawing_ids(self):
+        points = [[0, 0], [40, 0], [49, 18], [31, 29], [0, 24]]
+        contour = {"id": "source-outline", "layer": "0", "type": "polyline", "closed": True,
+                   "points": [[100 - y, 200 + x] for x, y in points], "reference": True}
+        lines = [{"id": f"source-edge-{index}", "layer": "0", "type": "line", "reference": True,
+                  "start": start, "end": end}
+                 for index, (start, end) in enumerate(zip(contour["points"], contour["points"][1:] + contour["points"][:1]))]
+        main = self.store.save_registry({"kind": "drawing", "name": "Источник", "parent": self.folder["id"], "entities": lines})
+        part = self.store.save_registry({"kind": "part", "name": "Пересобранная", "parent": self.folder["id"],
+                                         "entities": [{**contour, "id": "rebuilt-outline",
+                                                       "reference": False, "points": list(reversed(points))}]})
+        linked, = self.store.drawing_parts(main["id"])["entries"]
+        self.assertEqual(linked["id"], part["id"])
+        self.assertEqual(set(linked["sourceEntityIds"]), {line["id"] for line in lines})
+        exact = self.store.save_registry({"kind": "part", "name": "С исходными ID", "parent": self.folder["id"],
+                                          "entities": [{**line, "reference": False} for line in lines]})
+        self.assertEqual([entry["id"] for entry in self.store.drawing_parts(main["id"])["entries"]], [exact["id"]])
+        duplicate = self.store.save_registry({"kind": "drawing", "name": "Две позиции", "parent": self.folder["id"],
+                                              "entities": [contour, {**contour, "id": "second-outline",
+                                                                     "points": [[x + 100, y] for x, y in contour["points"]]}]})
+        self.assertEqual([entry["id"] for entry in self.store.drawing_parts(main["id"])["entries"]], [exact["id"]])
+        self.assertEqual(self.store.drawing_parts(duplicate["id"]), {"entries": []})
 
     def test_export_restore_roundtrip_keeps_kit_and_attached_models_only(self):
         self.add_cut("Заказ не переносится")
@@ -192,12 +472,18 @@ class ProductionTests(unittest.TestCase):
         self.store.restore_registry(legacy)
         self.assertEqual(self.store.registry(identifier)["createdAt"], self.model["createdAt"])
 
-    def test_registry_trash_hides_folder_descendants_and_keeps_linked_kit_usable(self):
+    def test_registry_trash_hides_linked_folder_descendants_until_restored(self):
         expected_paths = self.store.collect([self.member(self.kit)])
+        layout = self.save_backup_layout()
         moved = self.store.trash_registry(self.folder)
         active = {entry["id"] for entry in self.store.registry()["entries"]}
         self.assertFalse({self.folder["id"], self.part["id"]} & active)
-        self.assertEqual(self.store.collect([self.member(self.kit)]), expected_paths)
+        kit = self.store.registry(self.kit["id"])
+        self.assertEqual(kit["members"], [])
+        self.assertFalse(kit["layouts"][0]["valid"])
+        self.assertEqual(self.store.collect([self.member(kit)]), {"paths": []})
+        self.assertEqual(self.store.kit_layout(kit["id"], 1500, 1)["workspace"]["paths"], [])
+        self.assertEqual(self.store.save_registry({**kit, "members": []})["members"], [])
         trashed, = self.store.registry_trash()["entries"]
         self.assertEqual((trashed["id"], trashed["revision"], trashed["parent"], trashed["parentName"], trashed["trashedAt"]),
                          (moved["id"], moved["revision"], self.model["id"], self.model["name"], moved["trashedAt"]))
@@ -212,6 +498,9 @@ class ProductionTests(unittest.TestCase):
         self.assertNotIn("trashedAt", restored)
         self.assertEqual(self.store.registry_trash(), {"entries": []})
         self.assertIn(self.part["id"], {entry["id"] for entry in self.store.registry()["entries"]})
+        self.assertEqual(self.store.registry(kit["id"])["members"], [self.member(self.part, 2)])
+        self.assertEqual(self.store.collect([self.member(kit)]), expected_paths)
+        self.assertEqual(self.store.kit_layout(kit["id"], 1500, 1), layout)
 
     def test_nested_trash_survives_archive_and_restores_child_to_desktop(self):
         child = self.store.trash_registry(self.folder)
@@ -226,26 +515,49 @@ class ProductionTests(unittest.TestCase):
         remaining, = target.registry_trash()["entries"]
         self.assertEqual(remaining["id"], parent["id"])
 
-    def test_purge_folder_keeps_parts_referenced_by_another_kit(self):
-        paths = self.store.collect([self.member(self.kit)])
+    def test_purge_folder_drops_members_from_surviving_kit_and_preserves_empty_kit_in_backup(self):
         expendable = self.store.save_registry({"kind": "folder", "name": "Без ссылок", "parent": self.folder["id"]})
         folder = self.store.trash_registry(self.folder)
         self.assertEqual(self.store.purge_registry_trash(folder), {"id": folder["id"], "deleted": True})
         self.assertEqual(self.store.registry_trash(), {"entries": []})
         self.assertEqual({entry["id"] for entry in self.store.registry()["entries"]},
                          {self.model["id"], self.kit["id"]})
-        self.assertEqual(self.store.registry(self.kit["id"])["members"], self.kit["members"])
-        self.assertEqual(self.store.collect([self.member(self.kit)]), paths)
-        with self.assertRaises(RecordNotFound):
-            self.store.registry(expendable["id"])
-        archived_part = self.store.registry(self.part["id"])
-        with self.assertRaises(WorkspaceConflict):
-            self.store.trash_registry(archived_part)
-        with self.assertRaises(WorkspaceConflict):
-            self.store.move_registry_selection({"entries": [archived_part], "parent": None})
-        with self.assertRaises(WorkspaceConflict):
-            self.store.move_registry_selection({"entries": [self.kit], "parent": folder["id"]})
+        kit = self.store.registry(self.kit["id"])
+        self.assertEqual(kit["members"], [])
+        self.assertEqual(kit["revision"], self.kit["revision"] + 1)
+        self.assertEqual(self.store.collect([self.member(kit)]), {"paths": []})
+        for entry in (folder, expendable, self.part):
+            with self.subTest(identifier=entry["id"]), self.assertRaises(RecordNotFound):
+                self.store.registry(entry["id"])
+        with self.assertRaisesRegex(ValueError, "нет доступных деталей"):
+            self.add_cut("Пустой комплект")
+        target = ProductionStore(self.store.path.with_name("restored-empty-kit.sqlite3"))
+        target.restore_registry(self.store.export_registry())
+        self.assertEqual(target.registry(kit["id"]), kit)
         self.store.check()
+
+    def test_purge_part_leaves_existing_cut_snapshot_and_hides_archived_member_in_active_kit(self):
+        cut_id = self.add_cut("Обивка")
+        snapshot = self.store.workspace(cut_id, "design")
+        part = self.store.trash_registry(self.part)
+        self.store.purge_registry_trash(part)
+        self.assertTrue(self.store.registry(part["id"])["archivedAt"])
+        self.assertEqual(self.store.registry(self.kit["id"])["members"], [])
+        self.assertEqual(self.store.collect([self.member(self.kit)]), {"paths": []})
+        self.assertEqual(self.store.workspace(cut_id, "design"), snapshot)
+
+    def test_new_cut_uses_active_members_of_kit_while_one_part_is_in_trash(self):
+        other = self.store.save_registry({"kind": "part", "name": "Спинка", "entities": self.part["entities"]})
+        kit = self.store.save_registry({**self.kit, "members": [self.member(self.part, 2), self.member(other)]})
+        hidden = self.store.trash_registry(self.part)
+        self.assertEqual(self.store.registry(kit["id"])["members"], [self.member(other)])
+        self.store.save_registry({**kit, "members": [self.member(other, 2)]})
+        cut_id = self.add_cut("Обивка без сиденья")
+        workspace = self.store.workspace(cut_id, "design")["workspace"]
+        self.assertEqual([path["partName"] for path in workspace["paths"]], [other["name"]] * 4)
+        self.store.restore_trashed_registry(hidden)
+        self.assertEqual(self.store.registry(kit["id"])["members"], [self.member(self.part, 2), self.member(other, 2)])
+        self.assertEqual(self.store.workspace(cut_id, "design")["workspace"], workspace)
 
     def test_empty_trash_keeps_order_model_and_cut_kit_with_its_parts(self):
         kit = self.store.save_registry({**self.kit, "action": "move", "parent": self.folder["id"]})
@@ -333,9 +645,10 @@ class ProductionTests(unittest.TestCase):
         external_part = self.store.save_registry({"kind": "part", "name": "Внешняя деталь", "entities": self.part["entities"]})
         kit = self.store.save_registry({**self.kit, "members": [self.member(self.part), self.member(hidden_part),
                                                               self.member(external_part)]})
-        layout = self.save_backup_layout()
         trashed_part = self.store.trash_registry(hidden_part)
         self.store.purge_registry_trash(trashed_part)
+        kit = self.store.registry(kit["id"])
+        layout = self.save_backup_layout()
         hidden_folder = self.store.save_registry({"kind": "folder", "name": "Скрытая папка", "parent": self.folder["id"]})
         self.store.save_registry({"kind": "folder", "name": "Скрытый потомок", "parent": hidden_folder["id"]})
         self.store.trash_registry(hidden_folder)
@@ -361,7 +674,7 @@ class ProductionTests(unittest.TestCase):
         self.assertEqual(copied_drawing["model3d"], drawing["model3d"])
         self.assertEqual(copied_drawing["entities"], drawing["entities"])
         copied_kit = self.store.registry(copied_kit["id"])
-        self.assertEqual(copied_kit["members"], [self.member(copied_part), self.member(hidden_part), self.member(external_part)])
+        self.assertEqual(copied_kit["members"], [self.member(copied_part), self.member(external_part)])
         copied_layout = self.store.kit_layout(copied_kit["id"], 1500, 1)
         self.assertTrue(copied_layout["valid"])
         self.assertEqual(copied_layout["revision"], 1)
@@ -406,7 +719,9 @@ class ProductionTests(unittest.TestCase):
                         self.store.rename_registry(payload)
         saved_layout = self.store.kit_layout(self.kit["id"], 1500, 1)
         self.assertTrue(saved_layout["valid"])
-        self.assertEqual(saved_layout["workspace"], layout["workspace"])
+        self.assertEqual(saved_layout["workspace"], {**layout["workspace"], "paths": [
+            {**path, "partName": self.part["name"] + " новая"} for path in layout["workspace"]["paths"]
+        ]})
         self.store.trash_registry(self.store.registry(folder["id"]))
         part = self.store.registry(self.part["id"])
         with self.assertRaisesRegex(WorkspaceConflict, "корзины"):
@@ -447,6 +762,88 @@ class ProductionTests(unittest.TestCase):
         collected = self.store.collect([self.member(resaved)])["paths"]
         self.assertEqual(len(collected), 2)
         self.assertTrue(all("partLegend" not in path for path in collected))
+
+    def test_cad_annotations_and_private_stamp_survive_centering_copy_move_and_backup(self):
+        contour = {"id": "contour", "type": "polyline", "layer": "0", "closed": True,
+                   "points": [[100, 70], [140, 70], [140, 90], [100, 90]]}
+        annotations = [
+            {"id": "plain", "kind": "text", "position": [150, 110], "text": "Пометка\nВторая строка"},
+            {"id": "leader", "kind": "leader", "position": [145, 100], "anchor": [120, 70], "text": "Выноска",
+             "attachment": {"entityId": "contour", "fraction": 0.165}},
+        ]
+        legend = {"developer": "Разработчик", "comments": "Общие", "employeeComments": "Цех\nСтрока",
+                  "designerComments": "Служебные"}
+        drawing = self.store.save_registry({"kind": "drawing", "name": "Схема", "entities": [contour],
+                                            "cadAnnotations": annotations})
+        part = self.store.save_registry({"kind": "part", "name": "Деталь", "entities": [contour],
+                                         "cadAnnotations": annotations, "partLegend": legend})
+        self.assertEqual(drawing["cadAnnotations"], annotations)
+        self.assertEqual(part["cadAnnotations"], [
+            {**annotations[0], "position": [30, 30]},
+            {**annotations[1], "position": [25, 20], "anchor": [0, -10]},
+        ])
+        plain = self.store.save_registry({"kind": "part", "name": part["name"], "entities": [contour]})
+        self.assertEqual(self.store.collect([self.member(part)]), self.store.collect([self.member(plain)]))
+        edits = {field: part[field] for field in ("id", "revision", "kind", "parent", "name")}
+        part = self.store.save_registry({**edits, "partLegend": {"developer": "Новый", "comments": legend["comments"]}})
+        self.assertEqual(part["partLegend"]["employeeComments"], legend["employeeComments"])
+        self.assertEqual(part["partLegend"]["designerComments"], legend["designerComments"])
+        self.assertEqual(part["partLegend"]["date"], datetime.now(MOSCOW_TIME).strftime("%m.%Y"))
+
+        copied_drawing, copied_part = self.store.copy_registry_selection({"entries": [drawing, part],
+                                                                          "parent": self.folder["id"]})["entries"]
+        moved = self.store.save_registry({"id": part["id"], "revision": part["revision"],
+                                          "action": "move", "parent": self.model["id"]})
+        self.assertEqual(moved["cadAnnotations"], part["cadAnnotations"])
+        self.assertEqual(moved["partLegend"], part["partLegend"])
+        snapshot = self.store.export_registry()
+        target = ProductionStore(self.store.path.with_name("restored-annotated.sqlite3"))
+        target.restore_registry(snapshot)
+        self.assertEqual(target.export_registry(), snapshot)
+        self.assertEqual(target.registry(copied_drawing["id"])["cadAnnotations"], annotations)
+        self.assertEqual(target.registry(copied_part["id"])["partLegend"], part["partLegend"])
+        self.assertTrue(all("cadAnnotations" not in summary and "partLegend" not in summary
+                            for summary in target.registry()["entries"]))
+        part = self.store.save_registry({**moved, "entities": [{**moved["entities"][0], "id": "replacement"}]})
+        leader = part["cadAnnotations"][1]
+        self.assertEqual(leader["anchor"], [0, -10])
+        self.assertNotIn("attachment", leader)
+        cleared = self.store.save_registry({**part, "cadAnnotations": [], "partLegend": None})
+        self.assertEqual(cleared["cadAnnotations"], [])
+        self.assertNotIn("partLegend", cleared)
+
+    def test_canonical_stamp_comment_preserves_both_legacy_values_at_full_length(self):
+        general = "А" * 2000
+        employee = "\U0001F9F5" * 2000
+        merged = general + "\n\n" + employee
+        part = self.store.save_registry({**self.part, "partLegend": {
+            "comments": general, "employeeComments": employee, "designerComments": general,
+        }})
+        current = self.store.save_registry({**part, "partLegend": {"comments": merged, "employeeComments": ""}})
+        self.assertEqual(current["partLegend"]["comments"], merged)
+        self.assertEqual(current["partLegend"]["designerComments"], general)
+        self.assertEqual(current["partLegend"]["employeeComments"], "")
+        copied, = self.store.copy_registry_selection({"entries": [current], "parent": None})["entries"]
+        target = ProductionStore(self.store.path.with_name("restored-stamp.sqlite3"))
+        target.restore_registry(self.store.export_registry())
+        self.assertEqual(target.registry(copied["id"])["partLegend"], current["partLegend"])
+        for field, value in (("comments", merged + "!"), ("designerComments", general + "!"),
+                             ("employeeComments", employee + "!")):
+            with self.subTest(field=field), self.assertRaises(ValueError):
+                self.store.save_registry({**current, "partLegend": {field: value}})
+
+    def test_cad_annotations_reject_invalid_fields_and_points_atomically(self):
+        document = {"kind": "drawing", "name": "Схема", "entities": []}
+        saved = self.store.save_registry(document)
+        text = {"id": "text", "kind": "text", "position": [1, 2], "text": "Текст"}
+        leader = {**text, "kind": "leader", "anchor": [2, 3]}
+        for annotations in ([text, text], [{**text, "position": [True, 0]}],
+                            [{**text, "position": [float("inf"), 0]}],
+                            [{**text, "anchor": [1, 2]}], [{**text, "text": "  "}],
+                            [{**leader, "attachment": {"entityId": "outline", "fraction": 1.1}}]):
+            with self.subTest(annotations=annotations), self.assertRaises(ValueError):
+                self.store.save_registry({**saved, "cadAnnotations": annotations})
+        self.assertEqual(self.store.registry(saved["id"]), saved)
 
     def test_registry_move_preserves_content_and_delete_respects_history(self):
         with self.assertRaises(WorkspaceConflict):
@@ -576,8 +973,15 @@ class ProductionTests(unittest.TestCase):
         cut_id = self.add_cut("Сохранённый состав")
         before = self.store.workspace(cut_id, "design")
 
-        part = self.store.save_registry({**self.part, "name": "Новое название"})
-        self.assertTrue(self.store.kit_layout(self.kit["id"], 1500, 2)["valid"])
+        part = self.store.save_registry({**self.part, "action": "move", "parent": None})
+        self.assertEqual(self.store.registry(self.kit["id"])["members"], [self.member(part, 2)])
+        part = self.store.save_registry({**part, "name": "Новое название"})
+        current = self.store.kit_layout(self.kit["id"], 1500, 2)
+        self.assertTrue(current["valid"])
+        self.assertEqual(current["workspace"]["paths"], [
+            {**{field: value for field, value in path.items() if field != "productName"}, "partName": part["name"]}
+            for path in saved["workspace"]["paths"]
+        ])
         changed = {**part["entities"][0], "points": [[0, 0], [45, 0], [45, 30], [0, 30]]}
         self.store.save_registry({**part, "entities": [changed]})
         with self.assertRaises(WorkspaceConflict):
@@ -586,6 +990,7 @@ class ProductionTests(unittest.TestCase):
         self.assertEqual((stale["saved"], stale["valid"], stale["revision"]), (True, False, 1))
         self.assertFalse(self.store.registry(self.kit["id"])["layouts"][0]["valid"])
         self.assertNotEqual(stale["workspace"]["source"]["filename"], saved["workspace"]["source"]["filename"])
+        self.assertEqual(max(x for path in stale["workspace"]["paths"] for x, _ in path["points"]), 45)
         copied, = self.store.copy_registry_selection({"entries": [self.kit], "parent": None})["entries"]
         self.assertEqual(self.store.registry(copied["id"])["layouts"], [])
         self.add_cut("Новый размер детали")
@@ -878,11 +1283,12 @@ class ProductionTests(unittest.TestCase):
         self.assertRegex(self.order["placedOn"], r"^[0-9]{4}-[0-9]{2}-[0-9]{2}$")
         with self.store.connect(write=True) as db:
             data = json.loads(db.execute("SELECT data FROM orders WHERE id=?", (order_id,)).fetchone()[0])
-            for field in ("placedOn", "dueOn", "notes"):
+            for field in ("placedOn", "placedAt", "dueOn", "notes"):
                 data.pop(field)
             db.execute("UPDATE orders SET data=? WHERE id=?", (json.dumps(data), order_id))
         old = self.store.orders(order_id)
         self.assertIsNone(old["placedOn"])
+        self.assertIsNone(old["placedAt"])
         self.assertIsNone(old["dueOn"])
         self.assertEqual(old["notes"], "")
         for overrides in ({"placedOn": "2026-02-29"}, {"placedOn": "2026-2-01"},
@@ -890,6 +1296,33 @@ class ProductionTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 self.store.update_order_metadata({**old, **overrides})
         self.assertEqual(self.store.orders(order_id), old)
+        updated = self.store.update_order_metadata({**old, "placedOn": datetime.now(MOSCOW_TIME).date().isoformat()})
+        self.assertIsNone(updated["placedAt"])
+
+    def test_order_placement_time_uses_one_moscow_instant_and_follows_the_original_date(self):
+        instant = datetime(2026, 12, 1, 0, 0, 2, tzinfo=MOSCOW_TIME)
+        current_date = "2026-12-01"
+        timestamp = "2026-12-01T00:00:02+03:00"
+        with patch("production_store.datetime", wraps=datetime) as clock:
+            clock.now.return_value = instant
+            self.order = self.store.save_order({"number": "Сегодня", "placedAt": "2000-01-01T12:34:56Z"})
+            clock.now.assert_called_once_with(MOSCOW_TIME)
+            for value, expected in (("2026-11-30", None), ("2026-12-02", None), (None, None), (current_date, timestamp)):
+                with self.subTest(placedOn=value):
+                    manual = self.store.save_order({"number": "Вручную", "placedOn": value})
+                    self.assertEqual((manual["placedOn"], manual["placedAt"]), (value, expected))
+        self.assertEqual((self.order["placedOn"], self.order["placedAt"]), (current_date, timestamp))
+        self.order = self.store.save_order({"id": self.order["id"], "revision": self.order["revision"], "notes": "Правка"})
+        self.assertEqual(self.order["placedAt"], timestamp)
+        cut_id = self.add_cut("Ткань")
+        self.arrange(cut_id)
+        order = self.store.publish_order(self.order, verify_arrangement)
+        self.assertEqual(order["placedAt"], timestamp)
+        self.assertEqual(self.store.workspace(cut_id, "operator")["order"]["placedAt"], timestamp)
+        backdated = self.store.update_order_metadata({**order, "placedOn": "2026-11-30"})
+        self.assertIsNone(backdated["placedAt"])
+        restored = self.store.update_order_metadata({**backdated, "placedOn": current_date})
+        self.assertIsNone(restored["placedAt"])
 
     def test_published_metadata_updates_without_changing_active_cut(self):
         cut_id = self.add_cut("Ткань")
@@ -910,6 +1343,68 @@ class ProductionTests(unittest.TestCase):
                                                "stats": new["cuts"][0]["stats"]}])
         with self.assertRaises(WorkspaceConflict):
             self.store.update_order_metadata({**order, "notes": "старая вкладка"})
+
+    def test_product_drawing_saves_independently_of_order_cut_state(self):
+        def fixture(image_format, dimensions, filename):
+            with BytesIO() as output:
+                Image.new("RGB", dimensions, "navy").save(output, image_format)
+                data = output.getvalue()
+            return data, {"name": filename, "contentType": f"image/{image_format.lower()}",
+                          "data": b64encode(data).decode("ascii")}
+
+        stamp = self.order["placedAt"]
+        original, png = fixture("PNG", (24, 16), "Изделие.png")
+        self.order = self.store.save_order({**self.order, "productDrawing": png})
+        self.assertEqual(self.order["placedAt"], stamp)
+        identifier = self.order["id"]
+        metadata = {"name": png["name"], "contentType": "image/png", "width": 24, "height": 16,
+                    "sizeBytes": len(original)}
+        self.assertEqual(self.order["productDrawing"], metadata)
+        self.assertEqual(self.store.order_product_drawing(identifier), {**metadata, "data": original})
+        listed, = self.store.orders()["orders"]
+        self.assertEqual(listed["productDrawing"], metadata)
+        with self.assertRaises(RecordNotFound):
+            self.store.order_product_drawing(identifier, published_only=True)
+        self.order = self.store.save_order({field: value for field, value in self.order.items() if field != "productDrawing"})
+        self.assertEqual(self.order["productDrawing"], metadata)
+        cut_id = self.add_cut("Ткань")
+        self.arrange(cut_id)
+        order = self.store.publish_order(self.order, verify_arrangement)
+        self.store.progress(cut_id, "start", "operator")
+        before = self.store.workspace(cut_id, "operator")
+        self.assertEqual(before["order"]["productDrawing"], metadata)
+
+        replacement, jpeg = fixture("JPEG", (18, 20), "Новый вид.jpg")
+        update = {"id": identifier, "revision": order["revision"], "productDrawing": jpeg}
+        changed = self.store.update_order_metadata(update)
+        self.assertEqual(changed["revision"], order["revision"] + 1)
+        self.assertEqual(changed["placedAt"], stamp)
+        self.assertEqual(self.store.order_product_drawing(identifier, published_only=True)["data"], replacement)
+        after = self.store.workspace(cut_id, "operator")
+        self.assertEqual((after["cutRevision"], after["workspace"], after["status"]),
+                         (before["cutRevision"], before["workspace"], "active"))
+        same = self.store.update_order_metadata({**update, "revision": changed["revision"]})
+        self.assertEqual(same["revision"], changed["revision"])
+        with self.assertRaises(WorkspaceConflict):
+            self.store.update_order_metadata({**update, "productDrawing": None})
+        cleared = self.store.update_order_metadata({**update, "revision": changed["revision"], "productDrawing": None})
+        self.assertNotIn("productDrawing", cleared)
+        self.assertIsNone(self.store.order_product_drawing(identifier))
+
+    def test_product_drawing_rejects_invalid_images_atomically(self):
+        with BytesIO() as output:
+            Image.new("1", (8193, 1)).save(output, "PNG")
+            too_wide = b64encode(output.getvalue()).decode("ascii")
+        invalid = (("image/svg+xml", b64encode(b"<svg/>").decode("ascii")),
+                   ("image/jpeg", too_wide), ("image/png", too_wide),
+                   ("image/png", "invalid!"),
+                   ("image/png", b64encode(b"\x89PNG\r\n\x1a\ntruncated").decode("ascii")))
+        for content_type, encoded in invalid:
+            with self.subTest(content_type=content_type), self.assertRaises(ValueError):
+                self.store.update_order_metadata({**self.order, "notes": "Не сохранить", "productDrawing": {
+                    "name": "Изделие.png", "contentType": content_type, "data": encoded,
+                }})
+        self.assertEqual(self.store.orders(self.order["id"]), self.order)
 
     def test_published_pending_cut_requires_fresh_publication_while_others_are_active(self):
         first, second, third = self.add_cut("Ткань"), self.add_cut("Подкладка"), self.add_cut("Карман")
