@@ -2721,7 +2721,7 @@ def cad_sync_geometry(model_id, result, state, patterns):
         overrides = {key: value for key, value in overrides.items() if key in patterns}
     try:
         statuses, entities = _prepare_transfer(result, state, None, settings.get("allowanceMm", 10),
-                                              settings.get("notchDepthMm", 2), overrides)
+                                              settings.get("notchDepthMm", 5), overrides)
     except UpholsteryError as error:
         return {"entities": [], "patterns": {}, "issues": [{"id": key, "message": str(error)} for key in patterns]}
     ready = {status["id"] for status in statuses if status["ready"]}

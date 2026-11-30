@@ -752,8 +752,8 @@ const DIRECT_DISTANCE_LABELS = {
 const RECTANGLE_SIDES = ["A", "B"];
 const TOOL_PARAMETERS = {
   polygon: ["Правильный многоугольник", "Количество сторон", "Начать построение", "6"],
-  notch: ["Надсечка", "Глубина, мм", "Выбрать кромку", "3"],
-  "notch-series": ["Серия надсечек", "Глубина, мм", "Выбрать кромку", "3"],
+  notch: ["Надсечка", "Глубина, мм", "Выбрать кромку", "5"],
+  "notch-series": ["Серия надсечек", "Глубина, мм", "Выбрать кромку", "5"],
   "notch-edit": ["Изменить надсечку", "Глубина, мм", "Изменить глубину"],
   "notch-depth-all": ["Глубина всех надсечек", "Глубина, мм", "Применить ко всем"],
   fillet: ["Сопряжение", "Радиус, мм", "Скруглить"],
@@ -1217,6 +1217,7 @@ export function mountCadEditor(container, { document: draft, onBack, onSaveDocum
   let repairLocationFocused = false;
   let insertPointsTarget = null;
   let tool = "select";
+  let lastTool = null;
   let pending = [];
   let drawingReference = false;
   let copyMode = false;
@@ -5499,7 +5500,8 @@ export function mountCadEditor(container, { document: draft, onBack, onSaveDocum
   function onPointerDown(event) {
     if (!event.isPrimary && event.pointerType !== "mouse") return;
     if (gesture || ![0, 1, 2].includes(event.button)) return;
-    if (annotationDraft && event.button !== 1 && !spacePressed) {
+    const pan = event.button === 1 || pairing && spacePressed;
+    if (annotationDraft && !pan) {
       event.preventDefault();
       return;
     }
@@ -5511,7 +5513,7 @@ export function mountCadEditor(container, { document: draft, onBack, onSaveDocum
     flushPointerMove();
     canvas.focus({ preventScroll: true });
     const start = screenEvent(event);
-    if (event.button === 1 || spacePressed) {
+    if (pan) {
       event.preventDefault();
       gesture = { type: "pan", start, center, pointerId: event.pointerId };
     } else if (event.button === 0 && !running && !notchPreview) {
@@ -6531,6 +6533,7 @@ export function mountCadEditor(container, { document: draft, onBack, onSaveDocum
   for (const [key, button] of Object.entries(buttons)) {
     button.addEventListener("click", () => {
       if (key === "pair-parts") { setPairing(!pairing); return; }
+      if (key !== "select") lastTool = key;
       if (key === tool && hasDrawingMode(key)) {
         drawingReference = !drawingReference;
         update();
@@ -6609,14 +6612,16 @@ export function mountCadEditor(container, { document: draft, onBack, onSaveDocum
       defaultKey: defaultKeys[id],
       builtInKeys: { undo: ["Ctrl+Z"], redo: ["Ctrl+Y", "Ctrl+Shift+Z"] }[id],
     })), { id: "copy", label: "Копировать в буфер", builtInKeys: ["Ctrl+C"] },
-    { id: "paste", label: "Вставить из буфера", builtInKeys: ["Ctrl+V"] }],
+    { id: "paste", label: "Вставить из буфера", builtInKeys: ["Ctrl+V"] },
+    { id: "last-tool", label: "Выбор последнего инструмента", defaultKey: "Space" }],
     activate(id) {
       if (patternWorkspace?.isVisible()) return false;
       if (id === "copy") return copyClipboard();
       if (id === "paste") return beginPaste();
-      const control = shortcutControls[id];
-      if (control.disabled || control.hidden || offsetPreview || notchPreview || running) return false;
-      control.click();
+      if (id === "last-tool" && pairing) return false;
+      const control = shortcutControls[id === "last-tool" ? lastTool : id];
+      if (!control || control.disabled || control.hidden || offsetPreview || notchPreview || running) return false;
+      if (id !== "last-tool" || tool !== lastTool) control.click();
       return true;
     },
   });
@@ -6903,7 +6908,7 @@ export function mountCadEditor(container, { document: draft, onBack, onSaveDocum
     }
   }, { ...listener, capture: true });
   container.addEventListener("keydown", event => {
-    if (patternWorkspace?.isVisible()) return;
+    if (event.defaultPrevented || patternWorkspace?.isVisible()) return;
     const key = event.key.toLowerCase();
     if (pairing) {
       if (key === "escape") {
@@ -6940,7 +6945,6 @@ export function mountCadEditor(container, { document: draft, onBack, onSaveDocum
     if (event.target.matches("input, select, textarea")) return;
     if (event.target === canvas && event.code === "Space") {
       event.preventDefault();
-      spacePressed = true;
     } else if (event.target === canvas && key === "delete") {
       event.preventDefault();
       removeSelected();

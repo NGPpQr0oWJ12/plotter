@@ -15,6 +15,7 @@ function acceptedKey(key) {
 }
 
 function shortcut(key, modifiers) {
+  if (key === "SPACE") return modifiers.length ? null : "Space";
   if (!acceptedKey(key)) return null;
   const has = modifier => modifiers.includes(modifier);
   if (has("Ctrl") && (has("Shift") ? CTRL_SHIFT_KEYS : CTRL_KEYS).has(key)) return null;
@@ -34,13 +35,18 @@ function fromEvent(event) {
   if (event.isComposing || event.metaKey || event.getModifierState("AltGraph")) return null;
   const { code, key } = event;
   const physicalKey = /^(?:Key([A-Z])|Digit(\d))$/.exec(code);
-  const value = physicalKey ? physicalKey[1] || physicalKey[2] : PRINTABLE_CODES[code] || key.toUpperCase();
+  const value = physicalKey ? physicalKey[1] || physicalKey[2]
+    : code === "Space" || key === " " ? "SPACE" : PRINTABLE_CODES[code] || key.toUpperCase();
   const modifiers = [
     ...(event.ctrlKey ? ["Ctrl"] : []),
     ...(event.altKey ? ["Alt"] : []),
     ...(event.shiftKey ? ["Shift"] : []),
   ];
   return shortcut(value, modifiers);
+}
+
+function keyLabel(key) {
+  return key === "Space" ? "Пробел" : key;
 }
 
 function element(root, tag, className = "", text = "") {
@@ -148,7 +154,7 @@ export function mountCadShortcuts(container, { commands, activate, signal }) {
     let hasMatches = false;
     let focusHidden = false;
     for (const [id, { row }] of rows) {
-      const match = !query || [commandLabels.get(id), ...displayKeys(id)].some(value => value.toLocaleLowerCase().includes(query));
+      const match = !query || [commandLabels.get(id), ...displayKeys(id).map(keyLabel)].some(value => value.toLocaleLowerCase().includes(query));
       focusHidden ||= !match && row.contains(root.activeElement);
       row.hidden = !match;
       hasMatches ||= match;
@@ -161,7 +167,7 @@ export function mountCadShortcuts(container, { commands, activate, signal }) {
     for (const [id, { row, key, assign, clear }] of rows) {
       const active = capturing === id;
       row.classList.toggle("is-capturing", active);
-      key.textContent = active ? "Нажмите клавишу" : displayKeys(id).join(" / ") || "—";
+      key.textContent = active ? "Нажмите клавишу" : displayKeys(id).map(keyLabel).join(" / ") || "—";
       assign.textContent = active ? "Отменить ввод" : "Назначить";
       assign.setAttribute("aria-label", assign.textContent + " — " + commandLabels.get(id));
       clear.disabled = !bindings.has(id);
@@ -264,12 +270,12 @@ export function mountCadShortcuts(container, { commands, activate, signal }) {
     }
     const conflict = keys.get(key);
     if (conflict && conflict !== capturing) {
-      announce(key + " уже назначено команде «" + commandLabels.get(conflict) + "». Сначала освободите это сочетание.", true);
+      announce(keyLabel(key) + " уже назначено команде «" + commandLabels.get(conflict) + "». Сначала освободите это сочетание.", true);
       return;
     }
     const label = commandLabels.get(capturing);
     apply(capturing, key);
-    describeChange("Команде «" + label + "» назначено " + key + ".");
+    describeChange("Команде «" + label + "» назначено " + keyLabel(key) + ".");
   }, listener);
   dialog.addEventListener("close", () => {
     capturing = null;
@@ -291,7 +297,9 @@ export function mountCadShortcuts(container, { commands, activate, signal }) {
         || root.querySelector("dialog[open]")
         || event.target.closest?.("input, textarea, select, [role=textbox]")
         || event.target.isContentEditable) return;
-    const id = keys.get(fromEvent(event));
+    const key = fromEvent(event);
+    if (key === "Space" && event.target.closest?.("button, summary, [role=button]")) return;
+    const id = keys.get(key);
     if (!id || activate(id) === false) return;
     event.preventDefault();
     event.stopPropagation();
