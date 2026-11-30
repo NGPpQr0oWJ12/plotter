@@ -1,4 +1,5 @@
 const api = "/api/cad/3d/";
+const DEFAULT_NOTCH_DEPTH_MM = 5;
 const mm = new Intl.NumberFormat("ru", { maximumFractionDigits: 1 });
 const pct = new Intl.NumberFormat("ru", { maximumFractionDigits: 4 });
 const distance = (a, b) => Math.hypot(...a.map((value, i) => value - b[i]));
@@ -165,7 +166,7 @@ export function mountPatternTools(host, {
       <summary>Припуски</summary>
       <div class="pattern-settings">
         <label>Припуск, мм <input data-in="allowance" type="number" min="0" step="any" value="10" required></label>
-        <label>Глубина насечки, мм <input data-in="depth" type="number" min="0" step="any" value="2" required></label>
+        <label>Глубина насечки, мм <input data-in="depth" type="number" min="0" step="any" value="${DEFAULT_NOTCH_DEPTH_MM}" required></label>
       </div>
       <details>
         <summary>Припуски выбранной детали и крепления</summary>
@@ -1000,7 +1001,7 @@ export function mountPatternTools(host, {
       fields["part-search"].value = "";
       notchKind = "";
       fields.allowance.value = transferSettings().allowanceMm ?? 10;
-      fields.depth.value = transferSettings().notchDepthMm ?? 2;
+      fields.depth.value = transferSettings().notchDepthMm ?? DEFAULT_NOTCH_DEPTH_MM;
       pairPanels = null;
       pickTarget = null;
       notchFeedback = null;
