@@ -57,7 +57,7 @@ button:focus-visible, input:focus-visible, select:focus-visible, summary:focus-v
 .launch-head { display:grid; grid-template-columns:minmax(0,1fr) auto; align-items:center; gap:5px 8px; flex:none; }
 .launch-head h2 { margin:0; font-size:16px; letter-spacing:-.02em; }
 .launch-status { grid-column:1 / -1; display:flex; flex-wrap:wrap; align-items:center; gap:4px 8px; }
-.machine-address { color:#333; font-size:13px; font-variant-numeric:tabular-nums; }
+.machine-address, .machine-compensation { color:#333; font-size:13px; font-variant-numeric:tabular-nums; }
 .machine-state { display:flex; align-items:center; gap:6px; padding:3px 7px; border-radius:5px; background:#f1f1f1; color:#333; font-size:13px; font-weight:700; white-space:nowrap; }
 .status-dot { display:inline-block; width:7px; height:7px; border-radius:50%; background:#777777; }
 .machine-state.connected { background:#e6f7ef; color:#124331; }
@@ -515,6 +515,7 @@ button:focus-visible, input:focus-visible, select:focus-visible, summary:focus-v
 .measurement-heading { display:flex; align-items:center; gap:8px; color:#25323f; }
 #measurement-count { margin-inline-start:auto; color:#526170; font-size:12px; font-variant-numeric:tabular-nums; }
 .measurement-panel p { margin:0; color:#34495b; font-size:12px; }
+.measurement-notch-option { display:flex; align-items:center; gap:5px; font-size:12px; }
 .measurement-panel .icon-button { width:28px; height:28px; flex:none; }
 .measurement-list { display:grid; gap:3px; margin:0; padding:0; list-style:none; }
 .measurement-list li { display:flex; align-items:center; gap:4px; padding:1px 3px 1px 8px; border-inline-start:3px solid var(--measurement-color); border-radius:4px; background:#f4f6f9; }

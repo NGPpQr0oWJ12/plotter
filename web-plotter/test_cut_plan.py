@@ -12,6 +12,62 @@ def rectangle(x0, y0, x1, y1, layer="Крой"):
 
 
 class CutPlanTests(unittest.TestCase):
+    def test_compensated_perimeter_keeps_its_direction_on_every_pass(self):
+        # The long edges must traverse both feed seams in opposite directions.
+        for clockwise in (True, False):
+            for optimize in (False, True):
+                with self.subTest(clockwise=clockwise, optimize=optimize):
+                    contour = rectangle(10, 10, 245, 50)
+                    if clockwise:
+                        contour["points"].reverse()
+                    job = {"paths": [contour], "optimize": optimize}
+                    plan = prepare_cut_plan(job, 100, 100, 1, knife_compensation_mm=1.5)
+                    self.assertFalse(plan["issues"])
+                    self.assertEqual(len(plan["pages"]), 3)
+                    delta = 1.5 if clockwise else -1.5
+                    left, right = 10 - delta, 245 + delta
+                    bottom, top = 10 - delta, 50 + delta
+                    edges = {"bottom": 0, "top": 0, "left": 0, "right": 0}
+                    sign = -1 if clockwise else 1
+                    for page in plan["pages"]:
+                        for path in page["paths"]:
+                            for (x0, y0), (x1, y1) in pairwise(path["points"]):
+                                if y0 == y1 == bottom:
+                                    edge, length = "bottom", sign * (x1 - x0)
+                                elif y0 == y1 == top:
+                                    edge, length = "top", sign * (x0 - x1)
+                                elif x0 == x1 == left:
+                                    edge, length = "left", sign * (y0 - y1)
+                                elif x0 == x1 == right:
+                                    edge, length = "right", sign * (y1 - y0)
+                                else:
+                                    self.fail(f"Unexpected edge {(x0, y0), (x1, y1)}")
+                                self.assertGreater(length, 0)
+                                edges[edge] += length
+                    self.assertEqual(edges, {"bottom": right-left, "top": right-left,
+                                             "left": top-bottom, "right": top-bottom})
+
+    def test_compensated_plan_uses_design_dimensions_and_keeps_mark_before_outer_edge(self):
+        contour = {**rectangle(20, 20, 103, 103), "partNumber": 1}
+        mark = {"points": [[50, 103], [50, 106]], "notch": True, "partNumber": 1}
+        job = {"paths": [contour, mark], "optimize": True, "materialWidthMm": 200}
+        direct = prepare_cut_plan(job, 300, 200, .12, knife_compensation_mm=1.5)
+        nominal = prepare_cut_plan(job, 300, 200, .12)
+        self.assertFalse(direct["issues"])
+        self.assertEqual(direct["material"], nominal["material"])
+        first, second = direct["pages"][0]["paths"]
+        self.assertEqual([first["index"], second["index"]], [1, 0])
+        self.assertCountEqual(first["points"], mark["points"])
+        self.assertEqual(max(x for x, y in second["points"]) - min(x for x, y in second["points"]), 80)
+
+    def test_compensation_checks_both_nominal_and_commanded_machine_bounds(self):
+        base = rectangle(1, 1, 81, 81)
+        for contour in (dict(base, points=list(reversed(base["points"]))), rectangle(-1, 1, 81, 81)):
+            with self.subTest(contour=contour):
+                plan = prepare_cut_plan({"paths": [contour]}, 100, 100, .12, knife_compensation_mm=1.5)
+                self.assertEqual(plan["issues"][0]["indices"], [0])
+                self.assertFalse(plan["pages"])
+
     def test_extended_trim_reaches_beyond_the_fabric_without_cutting_through_a_part(self):
         job = {"paths": [rectangle(20, 10, 220, 40)], "materialWidthMm": 1380, "optimize": False}
         plan = prepare_cut_plan(job, 100, 1650, 1, extended_waste_trim=True)

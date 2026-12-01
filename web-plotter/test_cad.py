@@ -99,6 +99,23 @@ class CadImportTests(unittest.TestCase):
             {"points": [[0, 0], [20, 0], [20, 10], [0, 10]], "closed": True, "layer": "0"},
         ])
 
+    def test_import_preserves_returning_open_notch_and_authored_closed_polyline(self):
+        doc = ezdxf.new(units=units.MM)
+        model = doc.modelspace()
+        doc.layers.new("NOTCHES")
+        layer = {"layer": "NOTCHES"}
+        returning = [[10, 10], [10, 12], [10, 10]]
+        closed = [[20, 10], [22, 10], [22, 12]]
+        model.add_lwpolyline(returning, dxfattribs=layer)
+        model.add_lwpolyline(closed, close=True, dxfattribs=layer)
+
+        drawing = self.import_document(doc)
+        self.assertEqual(drawing["warnings"], [])
+        self.assertEqual(drawing["paths"], [
+            {"layer": "NOTCHES", "closed": False, "points": returning},
+            {"layer": "NOTCHES", "closed": True, "points": closed},
+        ])
+
     def test_import_reduces_straight_runs_and_preserves_a_notch_junction_and_open_gap(self):
         doc = ezdxf.new(units=units.MM)
         model = doc.modelspace()
@@ -223,6 +240,35 @@ class CadImportTests(unittest.TestCase):
         for paths in ([base, sides, base], [base, separate], [base, gap]):
             with self.subTest(paths=paths):
                 self.assertEqual(repair_closed_contours(paths).paths, paths)
+
+    def test_notch_cannot_supply_an_outline_edge(self):
+        rim = {"layer": "0", "points": [[10, 0], [10, 83], [0, 83], [0, 0]], "closed": False}
+        notch = {"layer": "0", "points": [[0, 0], [10, 0]], "closed": False, "notch": True}
+        other = {"layer": "0", "points": [[30, 0], [40, 0], [40, 83], [30, 0]], "closed": False}
+        paths = [rim, notch, other]
+        without_edge = repair_closed_contours(paths)
+        self.assertEqual(without_edge.closed_count, 1)
+        self.assertEqual(without_edge.paths[:2], [rim, notch])
+        self.assertEqual(without_edge.sources, [[0], [1], [2]])
+        self.assertEqual(without_edge.excluded, [])
+
+        # A real perimeter edge coincident with the mark still closes the outline.
+        with_edge = repair_closed_contours([*paths, {**notch, "notch": False}])
+        self.assertEqual(with_edge.closed_count, 2)
+        self.assertEqual(with_edge.sources, [[1], [2], [0, 3]])
+        self.assertEqual(with_edge.paths[0], notch)
+        self.assertTrue(with_edge.paths[-1]["closed"])
+
+    def test_notch_role_prevents_both_roundoff_and_manual_gap_closure(self):
+        for role in ({"layer": "0", "notch": True}, {"layer": " НаДсЕчКи "}):
+            for gap in (0, 0.0005, 0.012):
+                with self.subTest(role=role, gap=gap):
+                    mark = {**role, "closed": False, "points": [[0, 0], [2, 0], [1, 2], [0, gap]]}
+                    result = repair_closed_contours([mark], bridge_small_gaps=True)
+                    self.assertEqual(result.paths, [mark])
+                    self.assertEqual((result.closed_count, result.small_gap_count), (0, 0))
+        outline = {**mark, "notch": False}
+        self.assertTrue(repair_closed_contours([outline], bridge_small_gaps=True).paths[0]["closed"])
 
     def test_small_single_path_roundoff_keeps_original_endpoint(self):
         points = [[0, 0], [20, 0], [20, 10], [0, 10], [0, 0.0005]]

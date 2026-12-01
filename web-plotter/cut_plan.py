@@ -10,6 +10,7 @@ import re
 from shapely import LineString, Polygon, STRtree, box, get_parts
 from shapely.errors import GEOSException
 
+from knife_compensation import compensate_closed_paths, validate_perimeter_directions
 from machine import (FEED_SPEED, MAX_PATHS, MAX_POINTS, MIN_WASTE_TRIM_Y_MM, PlotterError,
                      build_plan, cut_route, number)
 from route_optimizer import optimize_page_route
@@ -51,6 +52,12 @@ def _drawing_extents(job):
         points = path.get("points") if isinstance(path, dict) else None
         if not isinstance(points, list) or len(points) < 2:
             raise PlotterError(f"Контур {index}: требуется не меньше двух точек.")
+        layer = path.get("layer", "0")
+        if type(path.get("closed", False)) is not bool or not isinstance(layer, str) or len(layer) > 255:
+            raise PlotterError(f"Контур {index}: неверные свойства контура.")
+        part_number = path.get("partNumber")
+        if part_number is not None and (type(part_number) is not int or not 1 <= part_number < 1 << 53):
+            raise PlotterError(f"Контур {index}: неверный номер детали.")
         count += len(points)
         if count > MAX_POINTS:
             raise PlotterError("Слишком много точек в задании. Уменьшите чертёж.")
@@ -254,10 +261,12 @@ def _ambiguous_trim_groups(shapes, contours, outlines, part_numbers, notch_flags
 
 
 def _trim_blocked_bands(shapes, tree, contours, outlines, markers, uncertain, page,
-                        boundary, machine_x, local_limit, trim_start, trim_end, final):
+                        boundary, machine_x, local_limit, trim_start, trim_end, final, knife_compensation_mm=0):
     start = page["startX"]
     effective_x = start + machine_x - COORDINATE_OFFSET_MM
-    rounding = XIAO_GRID_MM / 2 + EPSILON_MM
+    # Waste cuts are open strokes. Protect the design on both sides of their
+    # command line when the blade has a measured lateral displacement.
+    rounding = XIAO_GRID_MM / 2 + EPSILON_MM + abs(knife_compensation_mm)
     # Protect the intended footprint and any part of it that can reach the line
     # when a source X is rounded on either side of the feed boundary.
     min_x, max_x = min(boundary, effective_x - rounding), max(boundary, effective_x + rounding)
@@ -324,7 +333,8 @@ def _inward_trim_y(y, *, upward):
     return y
 
 
-def _plan_waste_trim(result, plan, job, width, height, page_add, part_numbers, notch_flags, *, extended_waste_trim):
+def _plan_waste_trim(result, plan, job, width, height, page_add, part_numbers, notch_flags, *,
+                     extended_waste_trim, knife_compensation_mm=0):
     pages = result["pages"]
     for page in pages:
         page["wasteTrim"] = {"paths": [], "issues": []}
@@ -364,7 +374,7 @@ def _plan_waste_trim(result, plan, job, width, height, page_add, part_numbers, n
     for page in pages:
         trim = page["wasteTrim"]
         final = page is pages[-1]
-        x = plan.bounds["maxX"] + margin if final else page["endX"]
+        x = max(plan.bounds["maxX"], result["bounds"]["maxX"]) + margin if final else page["endX"]
         local_x = section_local_x(x, page["startX"], local_limit)
         encoded_x = float(xiao_coordinates(local_x, 0)[0])
         if (not 0 <= local_x <= local_limit or local_x > result["passLimitMm"] + EPSILON_MM
@@ -373,7 +383,8 @@ def _plan_waste_trim(result, plan, job, width, height, page_add, part_numbers, n
             continue
         try:
             blocked, ambiguous = _trim_blocked_bands(shapes, tree, contours, outlines, markers, uncertain, page,
-                                                     x, encoded_x, local_limit, trim_start, trim_end, final)
+                                                     x, encoded_x, local_limit, trim_start, trim_end, final,
+                                                     knife_compensation_mm)
         except GEOSException:
             blocked, ambiguous = None, False
         if blocked is None:
@@ -455,7 +466,8 @@ def _calculate_totals(result, plan, job, height):
                   material=material, repairableContourCount=repaired)
 
 
-def prepare_cut_plan(job, width, height, page_add_mm, *, roll_pass_length_mm=None, extended_waste_trim=False):
+def prepare_cut_plan(job, width, height, page_add_mm, *, roll_pass_length_mm=None, extended_waste_trim=False,
+                     knife_compensation_mm=0, require_consistent_perimeters=False):
     """Return ordered contours in global mm, page boundaries and model timing.
 
     Roll pages describe a preview, not a verified hardware transfer sequence.
@@ -477,11 +489,30 @@ def prepare_cut_plan(job, width, height, page_add_mm, *, roll_pass_length_mm=Non
               "maxX": max(box[2] for box in extents), "maxY": max(box[3] for box in extents)}
     result = {"mode": "single" if bounds["maxX"] <= pass_limit + EPSILON_MM else "roll", "pages": [],
               "bounds": bounds, "issues": [], "seams": [], "passLimitMm": usable}
-    negatives = [index for index, (x, y, _, _) in enumerate(extents) if min(x, y) < -EPSILON_MM]
+    tool_job = job
+    tool_limits = extents
+    if require_consistent_perimeters or knife_compensation_mm:
+        try:
+            validate_perimeter_directions(job["paths"])
+            if knife_compensation_mm:
+                tool_job = {**job, "paths": compensate_closed_paths(job["paths"], knife_compensation_mm)}
+                tool_extents = _drawing_extents(tool_job)
+        except PlotterError as error:
+            match = re.search(r"Контур (\d+)", str(error))
+            result["issues"].append({"message": str(error), "indices": [int(match[1]) - 1] if match else []})
+            return result
+    if knife_compensation_mm:
+        # Validate the finished piece and the commanded carriage positions.
+        tool_limits = [(min(a[0], b[0]), min(a[1], b[1]), max(a[2], b[2]), max(a[3], b[3]))
+                       for a, b in zip(extents, tool_extents)]
+        extents = tool_extents
+        max_x = max(box[2] for box in extents)
+        result["mode"] = "single" if max_x <= pass_limit + EPSILON_MM else "roll"
+    negatives = [index for index, (x, y, _, _) in enumerate(tool_limits) if min(x, y) < -EPSILON_MM]
     if negatives:
         result["issues"].append({"message": "Часть раскладки находится за рабочим нулём. Сдвиньте контуры в поле.",
                                  "indices": negatives})
-    too_wide = [index for index, (_, _, _, y) in enumerate(extents)
+    too_wide = [index for index, (_, _, _, y) in enumerate(tool_limits)
                 if float(f"{y + COORDINATE_OFFSET_MM:.3f}") > height]
     if too_wide:
         result["issues"].append({"message": f"Контуры выходят за ширину рабочего поля по Y ({height:g} мм).",
@@ -493,7 +524,10 @@ def prepare_cut_plan(job, width, height, page_add_mm, *, roll_pass_length_mm=Non
     if type(optimize) is not bool:
         raise PlotterError("Укажите, нужно ли оптимизировать порядок контуров.")
     # The planner needs stable source indices until after roll paths are split into sections.
-    plan = build_plan({**job, "optimize": False}, max(width, bounds["maxX"]), height)
+    design_plan = build_plan({**job, "optimize": False}, max(width, bounds["maxX"]), height)
+    plan = design_plan
+    if knife_compensation_mm:
+        plan = build_plan({**tool_job, "optimize": False}, max(width, max_x), height)
     if plan.repeats != 1 or plan.feed != 0:
         raise PlotterError("Повторы и фиксированная протяжка недоступны. Протяжка рассчитывается по границам проходов.")
     result["bounds"] = plan.bounds
@@ -532,10 +566,10 @@ def prepare_cut_plan(job, width, height, page_add_mm, *, roll_pass_length_mm=Non
         page = _page(1, 0.0, last_x, 0.0)
         page["paths"] = [_path(index, contour.layer, contour.points, contour.closed) for index, contour in indexed]
         result["pages"] = [page]
-        _plan_waste_trim(result, plan, job, width, height, page_add, part_numbers, notch_flags,
-                         extended_waste_trim=extended_waste_trim)
-        _prepare_route(result, plan, part_numbers, optimize, notch_flags)
-        _calculate_totals(result, plan, job, height)
+        _plan_waste_trim(result, design_plan, job, width, height, page_add, part_numbers, notch_flags,
+                         extended_waste_trim=extended_waste_trim, knife_compensation_mm=knife_compensation_mm)
+        _prepare_route(result, design_plan, part_numbers, optimize, notch_flags)
+        _calculate_totals(result, design_plan, job, height)
         return result
 
     if issues:
@@ -579,8 +613,8 @@ def prepare_cut_plan(job, width, height, page_add_mm, *, roll_pass_length_mm=Non
             pages[page_index]["paths"].append(_path(index, contour.layer, points, closed))
         result["seams"].extend({"x": x, "y": y, "index": index} for x, y in seams)
     result["pages"] = pages
-    _plan_waste_trim(result, plan, job, width, height, page_add, part_numbers, notch_flags,
-                     extended_waste_trim=extended_waste_trim)
-    _prepare_route(result, plan, part_numbers, optimize, notch_flags)
-    _calculate_totals(result, plan, job, height)
+    _plan_waste_trim(result, design_plan, job, width, height, page_add, part_numbers, notch_flags,
+                     extended_waste_trim=extended_waste_trim, knife_compensation_mm=knife_compensation_mm)
+    _prepare_route(result, design_plan, part_numbers, optimize, notch_flags)
+    _calculate_totals(result, design_plan, job, height)
     return result

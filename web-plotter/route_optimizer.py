@@ -99,7 +99,10 @@ def _dependencies(paths, source, fixed_sources, part_numbers, notch_flags):
     count = len(paths)
     predecessors = [set() for _ in paths]
     by_source = {}
-    path_bounds = [_bounds(path["points"]) for path in paths]
+    # Hole and notch dependencies belong to the design. The corresponding
+    # carriage path may lie to either side of that boundary after SP4 correction.
+    design_points = [source[path["index"]].points if path["closed"] else path["points"] for path in paths]
+    path_bounds = [_bounds(points) for points in design_points]
     by_x = sorted(range(count), key=lambda index: path_bounds[index][0])
     left_x = [path_bounds[index][0] for index in by_x]
     areas = {}
@@ -133,7 +136,7 @@ def _dependencies(paths, source, fixed_sources, part_numbers, notch_flags):
                     or inner_box[3] + widest_gap < outer_box[1]
                     or inner_box[1] - widest_gap > outer_box[3]):
                 continue
-            points = paths[child]["points"]
+            points = design_points[child]
             contained = _contains_box(outer_box, inner_box) and all(_inside(point, edges, budget) for point in points)
             if not contained:
                 if child_source in areas or child_source in fixed_sources:
@@ -329,7 +332,10 @@ def optimize_page_route(paths, origin, source, fixed_sources, part_numbers, notc
     for index, dependencies in enumerate(predecessors):
         for predecessor in dependencies:
             successors[predecessor].add(index)
-    fixed = [path["index"] in fixed_sources for path in paths]
+    # A pass boundary can turn a ring into an open stroke. Its winding still
+    # belongs to the original ring, even if the nearest entry is its far end.
+    fixed = [path["index"] in fixed_sources or (source[path["index"]].closed and not path["closed"])
+             for path in paths]
     options = [_entry_options(path, fixed[index]) for index, path in enumerate(paths)]
     candidates = [_initial_order(options, predecessors, successors, origin, nearest=nearest)
                   for nearest in (False, True)]
