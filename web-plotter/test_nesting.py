@@ -288,6 +288,19 @@ class NestingTests(unittest.TestCase):
             pack([{**tilted, "partNumber": 18, "partRotation": "none"}], width_mm=490, rotation="any")
         self.assertFalse(failure.exception.quarter_turn_fits)
 
+    def test_rotation_order_search_compacts_mixed_permissions(self):
+        dimensions = [(470, 730), (510, 650), (890, 740), (1020, 800), (460, 660), (580, 600)]
+        paths = [{**rectangle(0, 2000 * index, length, width), "partNumber": index + 1}
+                 for index, (length, width) in enumerate(dimensions)]
+        paths[0]["partRotation"] = paths[4]["partRotation"] = "none"
+        result = pack(paths, width_mm=1400, gap_mm=12, margin_mm=20, rotation="any")
+        self.assertLessEqual(result["lengthMm"], 2656)
+        self.assertEqual([result["placements"][index]["angle"] for index in (0, 4)], [0, 0])
+        plan = prepare_cut_plan({"paths": result["paths"], "materialWidthMm": 1400, "materialMarginMm": 20},
+                                2500, 1650, .12)
+        self.assertEqual(plan["issues"], [])
+        self.assertGreater(plan["material"]["utilizationPercent"], 75)
+
     def test_regular_parts_remain_complete_in_roll_plan(self):
         paths = [rectangle(5 * index, 2000 * index, 1350, 1000) for index in range(3)]
         paths.append(rectangle(0, 16000, 3200, 400))
@@ -312,6 +325,21 @@ class NestingTests(unittest.TestCase):
         self.assertEqual(len(plan["pages"]), result["pageCount"])
         self.assertEqual([page["feedAfterMm"] for page in plan["pages"]], [1404.5, 1403, 1403, 1403, 0])
 
+    def test_clean_feeds_expand_the_gap_only_to_the_requested_clearance(self):
+        paths = [rectangle(0, 150 * index, 110, 80) for index in range(3)]
+        options = dict(width_mm=125, gap_mm=5, margin_mm=20, page_length_mm=159.88, next_pass_margin_mm=20)
+        result = pack(paths, **options)
+        self.assertAlmostEqual(result["lengthMm"], 410.006)
+        plan = prepare_cut_plan({"paths": result["paths"], "materialWidthMm": 125, "materialMarginMm": 20},
+                                160, 1650, .12)
+        self.assertEqual((plan["issues"], plan["seams"], len(plan["pages"])), ([], [], 3))
+        for previous, following in zip(plan["pages"], plan["pages"][1:]):
+            [trim] = previous["wasteTrim"]["paths"]
+            first_x = min(x for path in following["paths"] for x, _ in path["points"])
+            self.assertGreaterEqual(first_x - trim["points"][0][0], 20)
+        with self.assertRaises(PlotterError):
+            pack(paths, **options, length_mm=400)
+
     def test_short_parts_can_use_space_beside_a_long_part(self):
         paths = [rectangle(0, 0, 240, 15)]
         paths.extend(rectangle(0, 100 * (index + 1), 55, 40) for index in range(3))
@@ -321,6 +349,17 @@ class NestingTests(unittest.TestCase):
         self.assertEqual(plan["issues"], [])
         self.assertEqual({seam["index"] for seam in plan["seams"]}, {0})
         self.assertEqual(len(plan["pages"]), result["pageCount"])
+
+    def test_next_pass_clearance_beside_overlength_piece_preserves_cut_length(self):
+        dimensions = [(500, 15), (110, 40), (110, 40), (110, 40)]
+        paths = [rectangle(0, 150 * index, length, width) for index, (length, width) in enumerate(dimensions)]
+        result = pack(paths, width_mm=110, gap_mm=5, margin_mm=20, page_length_mm=169.88, next_pass_margin_mm=20)
+        self.assertAlmostEqual(result["lengthMm"], 540)
+        plan = prepare_cut_plan({"paths": result["paths"], "materialWidthMm": 110, "materialMarginMm": 20},
+                                170, 1650, .12)
+        self.assertEqual((plan["issues"], len(plan["pages"])), ([], result["pageCount"]))
+        self.assertEqual({seam["index"] for seam in plan["seams"]}, {0})
+        self.assertTrue(all(page["wasteTrim"]["paths"] for page in plan["pages"]))
 
     def test_pass_partition_packs_multiple_groups_alongside_overlength_part(self):
         dimensions = [(300, 15), (160, 20), (200, 50), (170, 20), (120, 30)]
@@ -406,6 +445,24 @@ class NestingTests(unittest.TestCase):
         self.assertGreater(round(second["x"], 3) - round(first["x"], 3), 25)
         self.assertGreater(round(second["y"], 3) - round(first["y"], 3), 25)
         self.assertFalse(any(path["closed"] for path in result["paths"][:6]))
+
+    def test_detailed_saved_layout_can_keep_overlapping_boxes_with_clear_contours(self):
+        vertices = [(0, 0), (100, 0), (100, 25), (25, 25), (25, 100), (0, 100)]
+        points = []
+        for (x1, y1), (x2, y2) in zip(vertices, vertices[1:] + vertices[:1]):
+            points.extend([[x1 + (x2 - x1) * step / 30, y1 + (y2 - y1) * step / 30] for step in range(30)])
+        outline = {**contour(points), "partNumber": 1}
+        notch = {**contour([[25, 60], [29, 60]], closed=False), "partNumber": 1, "notch": True}
+        options = dict(width_mm=110, margin_mm=0, gap_mm=5, page_length_mm=149.88)
+        valid = pack([outline, notch, {**rectangle(35, 32, 60, 60), "partNumber": 2}], **options)
+        self.assertAlmostEqual(valid["lengthMm"], 102.5)
+        self.assertAlmostEqual(valid["placements"][1]["x"] - valid["placements"][0]["x"], 35)
+        invalid = pack([outline, notch, {**rectangle(31, 32, 60, 60), "partNumber": 2}], **options)
+        self.assertGreater(invalid["lengthMm"], valid["lengthMm"])
+        narrowed = pack([outline, notch, {**rectangle(35, 50, 60, 60), "partNumber": 2}],
+                        **(options | {"width_mm": 112, "margin_mm": 5}))
+        self.assertAlmostEqual(narrowed["lengthMm"], 110)
+        self.assertLessEqual(max(y for path in narrowed["paths"] for _, y in path["points"]), 106.99)
 
     def test_concave_layout_falls_back_for_unrecovered_or_invalid_outlines(self):
         points = [[0, 0], [100, 0], [100, 25], [25, 25], [25, 100], [0, 100]]

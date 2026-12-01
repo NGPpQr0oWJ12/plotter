@@ -53,6 +53,77 @@ class WorkspaceStoreTests(unittest.TestCase):
         reset = self.store.write(saved["revision"], layout)
         self.assertEqual(reset["workspace"], layout)
 
+    def test_automatic_trim_overrides_round_trip_per_pass(self):
+        layout = draft()
+        layout["optimization"]["skipTrimPasses"] = [4, 1, 4]
+        saved = self.store.write(0, layout)
+        self.assertEqual(WorkspaceStore(self.path).read(), saved)
+        self.assertEqual(saved["workspace"]["optimization"]["skipTrimPasses"], [1, 4])
+        for invalid in (None, True, [True], [0], [1.5], [129]):
+            with self.subTest(invalid=invalid):
+                layout["optimization"]["skipTrimPasses"] = invalid
+                with self.assertRaisesRegex(ValueError, "номера проходов"):
+                    self.store.write(saved["revision"], layout)
+        self.assertEqual(self.store.read(), saved)
+
+    def test_pass_trim_ranges_round_trip_independently_of_disabled_passes(self):
+        draft_state = draft()
+        ranges = [{"pass": 4, "minY": -10.5, "maxY": 1450.2}, {"pass": 2, "minY": 10, "maxY": 65}]
+        draft_state["optimization"].update(passTrimRanges=ranges, skipTrimPasses=[4])
+        saved = self.store.write(0, draft_state)
+        optimization = saved["workspace"]["optimization"]
+        self.assertEqual(optimization["passTrimRanges"], ranges[::-1])
+        self.assertEqual(optimization["skipTrimPasses"], [4])
+        self.assertEqual(WorkspaceStore(self.path).read(), saved)
+
+        bad_values = (None, [True], [ranges[0], ranges[0]], [{**ranges[0], "pass": True}],
+                      [{**ranges[0], "minY": False}], [{**ranges[0], "maxY": float("inf")}],
+                      [{**ranges[0], "maxY": ranges[0]["minY"]}], [{**ranges[0], "pass": 129}])
+        for invalid in bad_values:
+            with self.subTest(invalid=invalid):
+                draft_state["optimization"]["passTrimRanges"] = invalid
+                with self.assertRaises(ValueError):
+                    self.store.write(saved["revision"], draft_state)
+        self.assertEqual(self.store.read(), saved)
+
+    def test_sp4_auto_and_custom_round_trip_with_global_trim_switch(self):
+        layout = draft()
+        settings = layout["optimization"]
+        settings.update(sp4Compensation=None, wasteTrimEnabled=False, skipTrimPasses=[1, 3])
+        saved = self.store.write(0, layout)
+        self.assertEqual(WorkspaceStore(self.path).read()["workspace"], layout)
+
+        pair = {"clockwiseMm": -2.75, "counterclockwiseMm": 0.35}
+        settings.update(sp4Compensation=pair, wasteTrimEnabled=True)
+        saved = self.store.write(saved["revision"], layout)
+        self.assertEqual(WorkspaceStore(self.path).read()["workspace"], layout)
+        for bad in (True, "auto", {}, {**pair, "clockwiseMm": float("nan")},
+                    {**pair, "counterclockwiseMm": -5.001}):
+            with self.subTest(bad=bad):
+                settings["sp4Compensation"] = bad
+                with self.assertRaisesRegex(ValueError, "SP4"):
+                    self.store.write(saved["revision"], layout)
+        settings.update(sp4Compensation=pair, wasteTrimEnabled=0)
+        with self.assertRaisesRegex(ValueError, "поперечный рез"):
+            self.store.write(saved["revision"], layout)
+        self.assertEqual(self.store.read(), saved)
+
+    def test_common_trim_range_round_trips_with_legacy_settings_and_is_strict(self):
+        layout = draft()
+        settings = layout["optimization"]
+        pair = {"minY": -2.5, "maxY": 1450.25}
+        settings.update(wasteTrimRange=pair, wasteTrimEnabled=False,
+                        passTrimRanges=[{"pass": 1, "minY": 3, "maxY": 40}])
+        saved = self.store.write(0, layout)
+        self.assertEqual(WorkspaceStore(self.path).read()["workspace"], layout)
+        for invalid in (None, [], {}, {**pair, "minY": True}, {**pair, "maxY": float("inf")},
+                        {**pair, "maxY": -2.5}):
+            with self.subTest(invalid=invalid):
+                settings["wasteTrimRange"] = invalid
+                with self.assertRaisesRegex(ValueError, "поперечного реза"):
+                    self.store.write(saved["revision"], layout)
+        self.assertEqual(self.store.read(), saved)
+
     def test_corrupt_primary_recovers_previous_and_preserves_backup_on_next_save(self):
         layout = draft()
         first = self.store.write(0, layout)

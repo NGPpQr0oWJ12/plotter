@@ -74,21 +74,21 @@ class XiaoJobTests(unittest.TestCase):
 
     def test_single_page_waste_trim_preserves_signed_y_and_vertex_indices(self):
         plan = build_plan({"paths": [{"points": [[0, 0], [10, 20]]}]}, 2400, 1750)
-        trim = Contour(((5, -30), (5, 1420)), False, "Обрезка отхода")
+        trim = Contour(((5, -50), (5, 1480)), False, "Обрезка отхода")
         plan = replace(plan, contours=(*plan.contours, trim))
         job, finish = prepare_single_page(plan, tool=4, width=2400, height=1750, page_add_mm=0.12,
                                           waste_trim_count=1)
         self.assertEqual(job.path_end_indices, (2, 4))
         self.assertEqual(job.vertex(2), ((10.01, 20.01), True))
-        self.assertEqual(job.vertex(3), ((5.01, -29.99), False))
-        self.assertEqual(job.vertex(4), ((5.01, 1420.01), True))
+        self.assertEqual(job.vertex(3), ((5.01, -49.99), False))
+        self.assertEqual(job.vertex(4), ((5.01, 1480.01), True))
         self.assertEqual(finish.packet, b"end10120)\0")
 
     def test_only_trailing_waste_trim_contours_can_use_bounded_negative_y(self):
-        trim = Contour(((5, -30), (5, 1420)), False, "Обрезка отхода")
-        below_limit = Contour(((5, -30.001), (5, 1420)), False, trim.layer)
-        negative_x = Contour(((-1, -30), (5, 1420)), False, trim.layer)
-        above_limit = Contour(((5, -30), (5, 1750)), False, trim.layer)
+        trim = Contour(((5, -50), (5, 1480)), False, "Обрезка отхода")
+        below_limit = Contour(((5, -50.001), (5, 1480)), False, trim.layer)
+        negative_x = Contour(((-1, -50), (5, 1480)), False, trim.layer)
+        above_limit = Contour(((5, -50), (5, 1750)), False, trim.layer)
         for contours, count in [((trim,), 0), ((trim, self.line), 1), ((below_limit,), 1),
                                 ((negative_x,), 1), ((above_limit,), 1), ((trim,), 2)]:
             with self.subTest(contours=contours, count=count), self.assertRaises(JobEncodingError):

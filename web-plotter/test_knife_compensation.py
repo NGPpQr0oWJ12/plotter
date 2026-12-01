@@ -30,6 +30,25 @@ class KnifeCompensationTests(unittest.TestCase):
                 self.assertEqual({**corrected, "points": source["points"]}, source)
         self.assertEqual(ccw["points"][0], [103, 103])
 
+    def test_independent_signed_radial_offsets_preserve_winding_and_notches(self):
+        outer = ring([[20, 20], [70, 20], [70, 70], [20, 70]], partNumber=1)
+        hole = ring([[40, 40], [40, 50], [50, 50], [50, 40]], partNumber=1)
+        notch = {"points": [[40, 18], [40, 21]], "closed": False, "notch": True, "partNumber": 1}
+        result = compensate_closed_paths([outer, hole, notch], sp4_compensation={
+            "clockwiseMm": 2.5, "counterclockwiseMm": -0.75,
+        })
+        for source, shifted, bounds in zip((outer, hole), result,
+                                           ((20.75, 20.75, 69.25, 69.25), (37.5, 37.5, 52.5, 52.5))):
+            polygon = Polygon(shifted["points"])
+            self.assertEqual(polygon.bounds, bounds)
+            self.assertEqual(polygon.exterior.is_ccw, Polygon(source["points"]).exterior.is_ccw)
+            self.assertEqual(shifted["partNumber"], 1)
+        self.assertIs(result[2], notch)
+        _, unshifted, _ = compensate_closed_paths([outer, hole, notch], 1.5, sp4_compensation={
+            "clockwiseMm": 0, "counterclockwiseMm": -2,
+        })
+        self.assertIs(unshifted, hole)
+
     def test_rigid_motion_and_reflection_of_concave_part(self):
         points = [[2, 3], [24, 3], [24, 7], [10, 7], [10, 16], [2, 16]]
         def move(point):
@@ -100,7 +119,7 @@ class PerimeterDirectionTests(unittest.TestCase):
             {"points": [[0, 0], [83, 0], [83, 83]], "layer": "0", "closed": False},
             {"points": [[0, 0], [0, 83], [83, 83]], "layer": "0", "closed": False},
         ]
-        with self.assertRaisesRegex(PlotterError, "Контур 1.+Исправить"):
+        with self.assertRaisesRegex(PlotterError, "Контур 1.+редакторе 2D"):
             validate_perimeter_directions(paths)
         from cad import repair_closed_contours
         repaired = repair_closed_contours(paths).paths

@@ -39,7 +39,6 @@ const trackedHeadStates = new Set(["ready", "starting", "running", "pausing", "p
 const number = (value) => formatNumber.format(value);
 const included = () => placed.filter((_, index) => !excluded.has(index));
 const focused = () => document.visibilityState === "visible" && document.hasFocus();
-const demoSwitch = $("demo-switch");
 const newCutDialog = $("new-cut-dialog");
 const rollResetDialog = $("roll-reset-dialog");
 const moveToDialog = $("move-to-dialog");
@@ -112,8 +111,6 @@ let completedDrawingPaths = new Set();
 let completedDrawingParts = new Set();
 let restoredRunStatistics = null;
 let selectedCutPage = 1;
-let pagePickerPlan = null;
-let shownCutPage = null;
 let previewCutPage = null;
 let paintedSectionKey = "";
 let followedSectionKey = "";
@@ -148,6 +145,13 @@ let excluded = new Set();
 const drawingUndo = [];
 const drawingRedo = [];
 let routeApplied = true;
+let wasteTrimEnabled = true;
+let wasteTrimRange = null;
+let passTrimRanges = [];
+let sp4Compensation = null;
+let legacyCutSettings = null;
+let passTrimDialogContext = null;
+const passTrimDialog = $("section-settings-dialog");
 let contourRepair = null;
 let contourRepairProposal = null;
 const contourCheckDialog = $("contour-check-dialog");
@@ -789,8 +793,10 @@ function canvasSection(plan = cutPlan) {
   const matching = tracked?.planId === plan.planId && !["completed", "cancelled", "error"].includes(tracked.state);
   const waiting = matching && tracked.state === "advance";
   const kind = simulation.active ? "simulation" : waiting ? "next" : matching ? "current" : "preview";
+  const rollPage = controllerRoll?.planId === plan.planId ? controllerRoll.nextPage ?? controllerRoll.page : null;
+  const initialPage = layoutPreparation() || layoutReadOnly() ? 1 : selectedCutPage;
   const number = simulation.active ? simulation.visiblePage
-    : waiting ? tracked.page + 1 : matching ? tracked.page : previewCutPage ?? shownCutPage ?? 1;
+    : waiting ? tracked.page + 1 : matching ? tracked.page : previewCutPage ?? rollPage ?? initialPage;
   const page = plan.pages[number - 1] ?? plan.pages[0];
   return page ? { page, kind } : null;
 }
@@ -800,36 +806,242 @@ function trackedCanvasRun() {
   return cutProgress;
 }
 
-function canShowNextLaunchPass(section = canvasSection()) {
-  return Boolean(cutPlan && section && section.page.number < cutPlan.pages.length
-    && section.kind !== "current" && section.kind !== "next" && !currentUpload
-    && !drawingLocked({ editing: false }) && !busy() && !cutPlacementPreviewActive());
+function editablePassSettings() {
+  const section = canvasSection();
+  const machineLocked = !layoutPreparation() && (live.stopAvailable
+    || ["transferring", "ready", "unknown"].includes(trackedCanvasRun()?.state ?? activeRun?.state));
+  return Boolean(cutPlan?.pages.some(page => page.wasteTrim) && !legacyCutSettings
+    && (!section || section.kind === "preview") && !simulation.active && !currentUpload
+    && !drawingLocked() && !busy() && !machineLocked && !cutPlacementPreviewActive());
+}
+
+function samePassTrimRange(first, second) {
+  return first === second || Boolean(first && second && first.minY === second.minY && first.maxY === second.maxY);
+}
+
+function validSp4Compensation(pair) {
+  return Boolean(pair && [pair.clockwiseMm, pair.counterclockwiseMm].every(value =>
+    Number.isFinite(value) && Math.abs(value) <= 5));
+}
+
+function sameSp4Compensation(first, second) {
+  return first === second || Boolean(first && second && first.clockwiseMm === second.clockwiseMm
+    && first.counterclockwiseMm === second.counterclockwiseMm);
+}
+
+function automaticSp4Compensation() {
+  const offset = machine.sp4LeftCompensationMm;
+  if (validSp4Compensation(machine.sp4Compensation)) return machine.sp4Compensation;
+  if (Number.isFinite(offset) && offset !== 0 && Math.abs(offset) <= 5) {
+    return { clockwiseMm: offset, counterclockwiseMm: -offset };
+  }
+  return { clockwiseMm: 1.5, counterclockwiseMm: -1.5 };
+}
+
+function passTrimCoordinate(value) {
+  const text = value.trim().replace("−", "-").replace(",", ".");
+  return /^[+-]?(?:\d+(?:\.\d*)?|\.\d+)$/.test(text) ? Number(text) : NaN;
+}
+
+function fillPassTrimRange(range) {
+  $("section-trim-left").value = range ? String(range.maxY).replace(".", ",") : "";
+  $("section-trim-right").value = range ? String(range.minY).replace(".", ",") : "";
+}
+
+function fillSp4Compensation(pair) {
+  $("section-sp4-cw").value = String(pair.clockwiseMm).replace(".", ",");
+  $("section-sp4-ccw").value = String(pair.counterclockwiseMm).replace(".", ",");
+}
+
+function passTrimEnabled(number) {
+  return legacyCutSettings?.legacyTrim ? !legacyCutSettings.skipTrimPasses.includes(number) : wasteTrimEnabled;
+}
+
+function setPassTrimError(message = "") {
+  const error = $("section-trim-error");
+  updateText(error, message);
+  updateControl(error, "hidden", !message);
+}
+
+function renderPassTrimDialog() {
+  const { editable, limits, defaultRange, existing, legacyRanges, resetSp4 } = passTrimDialogContext;
+  const toggle = $("section-trim-toggle");
+  const showRange = toggle.checked && Boolean(limits || existing);
+  updateControl(toggle, "disabled", !editable);
+  updateControl($("section-trim-range"), "hidden", !showRange);
+  for (const id of ["section-trim-left", "section-trim-right"]) {
+    updateControl($(id), "disabled", !editable || !showRange || !limits);
+  }
+  updateControl($("section-trim-reset"), "disabled", !editable || !showRange || !(defaultRange || existing));
+  for (const id of ["section-sp4-cw", "section-sp4-ccw"]) updateControl($(id), "disabled", !editable);
+  updateControl($("section-sp4-reset"), "disabled", !editable || resetSp4 || !sp4Compensation
+    && !passTrimDialogContext.editedSp4);
+  const limitsText = limits ? `Допустимо от ${formatFeedDistance.format(limits.minY)} до ${formatFeedDistance.format(limits.maxY)} мм` : "";
+  updateText($("section-trim-limits"), limitsText);
+  updateControl($("section-trim-limits"), "hidden", !limitsText);
+  const status = !editable ? "Только просмотр" : toggle.checked && !limits ? "Для раскладки недоступны общие границы реза." : "";
+  updateText($("section-trim-status"), status);
+  updateControl($("section-trim-status"), "hidden", !status);
+  updateText($("section-trim-legacy"), editable
+    ? "После применения общий диапазон заменит прежние настройки отдельных проходов."
+    : "В этой раскладке сохранены настройки отдельных проходов.");
+  updateControl($("section-trim-legacy"), "hidden", !legacyRanges);
+  updateControl($("section-settings-apply"), "hidden", !editable);
+}
+
+function openPassTrimDialog() {
+  if (passTrimDialog.open || !layoutVisible() || !cutPlan) return;
+  const trims = cutPlan.pages.map(page => page.wasteTrim).filter(Boolean);
+  if (!trims.length) return;
+  const defaultRange = trims[0].defaultRange;
+  const commonLimits = trims.every(trim => trim.limits) ? {
+    minY: Math.max(...trims.map(trim => trim.limits.minY)),
+    maxY: Math.min(...trims.map(trim => trim.limits.maxY)),
+  } : null;
+  const limits = commonLimits && commonLimits.minY < commonLimits.maxY ? commonLimits : null;
+  const legacyRanges = !wasteTrimRange && passTrimRanges.length > 0;
+  const firstSavedRange = passTrimRanges.find(range => range.pass === cutPlan.pages[0].number);
+  const sharedLegacyRange = legacyRanges && firstSavedRange && cutPlan.pages.every(page =>
+    samePassTrimRange(firstSavedRange, passTrimRanges.find(range => range.pass === page.number)))
+    ? { minY: firstSavedRange.minY, maxY: firstSavedRange.maxY } : null;
+  const existing = wasteTrimRange ?? sharedLegacyRange;
+  const effective = cutPlan.sp4Compensation;
+  const openingSp4 = sp4Compensation ?? (validSp4Compensation(effective) ? effective : automaticSp4Compensation());
+  passTrimDialogContext = { plan: cutPlan, editable: editablePassSettings(), defaultRange, limits, existing,
+    legacyRanges, openingSp4, reset: false, resetSp4: false, editedSp4: false };
+  const enabledPasses = cutPlan.pages.filter(page => passTrimEnabled(page.number)).length;
+  $("section-trim-toggle").checked = enabledPasses > 0;
+  $("section-trim-toggle").indeterminate = enabledPasses > 0 && enabledPasses < cutPlan.pages.length;
+  fillPassTrimRange(existing ?? defaultRange);
+  fillSp4Compensation(openingSp4);
+  setPassTrimError();
+  renderPassTrimDialog();
+  passTrimDialog.showModal();
+}
+
+function applyPassTrimSettings(event) {
+  event.preventDefault();
+  const draft = passTrimDialogContext;
+  if (!draft?.editable || cutPlan !== draft.plan || !editablePassSettings()) {
+    passTrimDialog.close();
+    return;
+  }
+  const enabled = $("section-trim-toggle").checked;
+  const enteredSp4 = {
+    clockwiseMm: passTrimCoordinate($("section-sp4-cw").value),
+    counterclockwiseMm: passTrimCoordinate($("section-sp4-ccw").value),
+  };
+  if (!validSp4Compensation(enteredSp4)) {
+    setPassTrimError("Введите компенсацию SP4 для обоих направлений от −5 до +5 мм.");
+    $(Number.isFinite(enteredSp4.clockwiseMm) && Math.abs(enteredSp4.clockwiseMm) <= 5
+      ? "section-sp4-ccw" : "section-sp4-cw").focus();
+    return;
+  }
+  const compensation = draft.resetSp4 ? null
+    : sameSp4Compensation(enteredSp4, draft.openingSp4) ? sp4Compensation : enteredSp4;
+  let range = draft.existing;
+  if (enabled && draft.reset) range = null;
+  else if (enabled && draft.limits) {
+    const minY = passTrimCoordinate($("section-trim-right").value);
+    const maxY = passTrimCoordinate($("section-trim-left").value);
+    if (!Number.isFinite(minY) || !Number.isFinite(maxY)) {
+      setPassTrimError("Введите координаты обоих краёв.");
+      $(Number.isFinite(maxY) ? "section-trim-right" : "section-trim-left").focus();
+      return;
+    }
+    if (minY >= maxY) {
+      setPassTrimError("Координата левого края должна быть больше координаты правого.");
+      $("section-trim-left").focus();
+      return;
+    }
+    if (minY < draft.limits.minY || maxY > draft.limits.maxY) {
+      setPassTrimError("Края реза должны находиться в допустимом диапазоне.");
+      $(minY < draft.limits.minY ? "section-trim-right" : "section-trim-left").focus();
+      return;
+    }
+    const entered = { minY, maxY };
+    range = samePassTrimRange(entered, draft.defaultRange) ? null : entered;
+  }
+  passTrimDialog.close();
+  if (enabled === wasteTrimEnabled && samePassTrimRange(range, wasteTrimRange) && !passTrimRanges.length
+      && sameSp4Compensation(compensation, sp4Compensation)) return;
+  rememberDrawing("настройки проходов");
+  wasteTrimEnabled = enabled;
+  wasteTrimRange = range;
+  passTrimRanges = [];
+  sp4Compensation = compensation;
+  updateDrawing({ keepView: true });
+}
+
+function passTrimPlanStatus(plan) {
+  if (!legacyCutSettings?.legacyTrim && plan.wasteTrimEnabled !== wasteTrimEnabled) return "unsupported";
+  if (wasteTrimRange && !samePassTrimRange(plan.wasteTrimRange, wasteTrimRange)) return "unsupported";
+  const ranges = new Map(passTrimRanges.map(range => [range.pass, range]));
+  let invalid = false;
+  for (const { number, wasteTrim } of plan.pages) {
+    if (!passTrimEnabled(number)) {
+      if (wasteTrim?.enabled !== false || wasteTrim.paths?.length) return "unsupported";
+      continue;
+    }
+    if (wasteTrim?.enabled === false || (!legacyCutSettings?.legacyTrim && wasteTrim?.enabled !== true)) {
+      return "unsupported";
+    }
+    const requested = wasteTrimRange ?? ranges.get(number);
+    if (!requested) continue;
+    if (samePassTrimRange(wasteTrim?.range, requested)) continue;
+    if (wasteTrim?.range !== null || !samePassTrimRange(wasteTrim?.requestedRange, requested)) return "unsupported";
+    invalid = true;
+  }
+  return invalid ? "invalid" : null;
+}
+
+function sp4PlanUnsupported(plan) {
+  if (legacyCutSettings?.legacySp4) return false;
+  const pair = plan.sp4Compensation;
+  if (plan.sp4CompensationMode !== (sp4Compensation ? "custom" : "auto") || !validSp4Compensation(pair)
+      || (sp4Compensation && !sameSp4Compensation(pair, sp4Compensation))) return true;
+  return plan.canUpload && (pair.clockwiseMm !== 0 || pair.counterclockwiseMm !== 0)
+    && plan.sp4CompensationApplied !== true;
 }
 
 function updateCanvasSection() {
   const plan = cutPlan ?? pendingCanvasPlan;
   const section = canvasSection(plan);
+  const page = section?.page ?? plan?.pages[0];
+  const trim = page?.wasteTrim;
   const tools = $("canvas-section-tools");
-  updateControl(tools, "hidden", !section);
-  const passNavigation = $("launch-pass-navigation");
-  updateControl(passNavigation, "hidden", !section || plan.pages.length < 2);
+  updateControl(tools, "hidden", !section && !trim);
+  const trimOff = Boolean(page && !passTrimEnabled(page.number));
+  const settingsButton = $("section-settings-toggle");
+  updateControl(settingsButton, "hidden", !plan?.pages.some(entry => entry.wasteTrim));
+  updateControl(settingsButton, "disabled", !cutPlan);
+  if (passTrimDialog.open && (cutPlan !== passTrimDialogContext?.plan || !layoutVisible()
+      || passTrimDialogContext.editable !== editablePassSettings())) passTrimDialog.close();
+  updateControl($("section-prev"), "hidden", !section);
+  updateControl($("section-next"), "hidden", !section);
+  if (page) {
+    const focusButton = $("section-focus");
+    updateText(focusButton, `Проход ${page.number} из ${plan.pages.length}`);
+    updateControl(focusButton, "disabled", !cutPlan);
+    const choosePass = canChooseInitialPass(section) && page.canStart !== false;
+    updateControl(focusButton, "title", choosePass ? "Выбрать начальный проход и приблизить" : "Приблизить проход");
+  }
   if (section) {
-    const page = section.page;
-    updateText($("section-focus"), `Проход ${page.number} из ${plan.pages.length}`);
-    updateText($("launch-view-page"), `На схеме: ${page.number} из ${plan.pages.length}`);
-    updateControl($("launch-next-pass"), "disabled", !canShowNextLaunchPass(section));
-    updateControl($("section-focus"), "disabled", !cutPlan);
     const locked = !cutPlan || section.kind === "current" || section.kind === "next";
     updateControl($("section-prev"), "disabled", locked || page.number === 1);
     updateControl($("section-next"), "disabled", locked || page.number === plan.pages.length);
   }
   const pageKey = section ? `${plan.planId}/${section.page.number}` : "";
-  const trim = (section?.page ?? plan?.pages[0])?.wasteTrim;
-  const note = [trim?.paths.length ? "Обрезка отхода в конце прохода" : "", ...(trim?.issues ?? [])].filter(Boolean).join(". ");
+  const boundariesVisible = plan?.mode === "roll" && plan.pages.length > 1;
+  const trimVisible = plan?.pages.some(entry => passTrimEnabled(entry.number) && entry.wasteTrim?.paths.length);
+  updateControl($("pass-legend"), "hidden", !boundariesVisible && !trimVisible);
+  updateControl($("pass-legend-boundary"), "hidden", !boundariesVisible);
+  updateControl($("pass-legend-trim"), "hidden", !trimVisible);
+  const note = trimOff ? (legacyCutSettings?.legacyTrim ? "Поперечный рез отключён для этого прохода"
+    : "Поперечный рез отключён на всех проходах") : (trim?.issues ?? []).join(". ");
   const info = $("waste-trim-info");
   updateText(info, note);
   updateControl(info, "hidden", !note);
-  info.classList.toggle("has-trim", Boolean(trim?.paths.length));
   const paintKey = section ? `${pageKey}/${section.kind}/${Boolean(cutPlan)}` : plan?.planId ?? "";
   if (paintKey === paintedSectionKey) return;
   paintedSectionKey = paintKey;
@@ -849,9 +1061,21 @@ function navigateCanvasSection(direction) {
   if (section) openCanvasSection(section.page.number + direction);
 }
 
+function canChooseInitialPass(section) {
+  return section?.kind === "preview" && cutPlan?.canUpload && machine.apiVersion >= 17
+    && layoutVisible() && !layoutPreparation() && !layoutReadOnly() && !controllerRoll && !currentUpload
+    && !drawingLocked() && !busy() && !live.stopAvailable && !cutPlacementPreviewActive();
+}
+
+function focusCanvasSection() {
+  const section = canvasSection();
+  if (canChooseInitialPass(section)) openCanvasSection(section.page.number);
+  else fitCamera();
+}
+
 function openCanvasSection(page) {
   const section = canvasSection();
-  if (!section || !cutPlan.pages[page - 1]) return false;
+  if (!section || !cutPlan?.pages[page - 1]) return false;
   if (section.kind === "current" || section.kind === "next") {
     if (page !== section.page.number) return false;
     fitCamera();
@@ -860,8 +1084,15 @@ function openCanvasSection(page) {
   cameraMode = "work";
   if (simulation.active && section.page.number !== page) simulation.seek(page - 1, simulation.running);
   else {
-    if (!simulation.active) previewCutPage = page;
-    updateCanvasSection();
+    if (!simulation.active) {
+      previewCutPage = page;
+      if (canChooseInitialPass(section) && selectedCutPage !== page) {
+        selectedCutPage = page;
+        closeUploadConfirmation();
+        resetTransferChecklist();
+      }
+      renderLayoutActions();
+    } else updateCanvasSection();
   }
   if (section.page.number === page) resizeCamera();
   scheduleWorkspaceSave({ viewOnly: true });
@@ -907,6 +1138,7 @@ function renderPages() {
   const trimLines = [];
   if (camera && plan) {
     for (const page of plan.pages) {
+      if (!passTrimEnabled(page.number)) continue;
       for (const path of page.wasteTrim?.paths ?? []) {
         const y = -path.points[0][0];
         if (y < camera.y || y > camera.y + camera.height) continue;
@@ -1228,7 +1460,12 @@ function newCamera(content, overlayInsets) {
 
 function overlayWidth(id) {
   const panel = $(id);
-  return panel && getComputedStyle(panel).position === "absolute" ? panel.offsetWidth + 28 : 0;
+  const width = panel?.offsetWidth;
+  return width && getComputedStyle(panel).position === "absolute" ? width + 28 : 0;
+}
+
+function leftOverlayInset() {
+  return Math.max(overlayWidth("launch-controls"), overlayWidth("motion-panel"));
 }
 
 function resizeCamera({ keepView = false } = {}) {
@@ -1237,8 +1474,8 @@ function resizeCamera({ keepView = false } = {}) {
   const oldViewport = cameraViewport;
   cameraViewport = { width, height };
   const overlayInsets = {
-    left: overlayWidth("launch-controls"),
-    right: overlayWidth("canvas-controls"),
+    left: leftOverlayInset(),
+    right: 0,
   };
   const bedRight = fabricBedOffsetY();
   const content = {
@@ -1751,7 +1988,8 @@ function rememberDrawing(label) {
 }
 
 function drawingHistoryState(label) {
-  return { placed, excluded, selection, nestingSettings, routeApplied, fabricNapReversed, label };
+  return { placed, excluded, selection, nestingSettings, routeApplied, wasteTrimEnabled, wasteTrimRange, passTrimRanges,
+    sp4Compensation, fabricNapReversed, label };
 }
 
 function editSelection(transform, label, { keepRotation = false } = {}) {
@@ -2564,7 +2802,7 @@ function selectLegendParts(parts) {
   setSelection(new Set(parts.flatMap((part) => part.indices)));
   if (!camera || !selectedBounds || runInProgress() || simulation.active) return;
   const box = svgBox(selectedBounds);
-  const insets = { left: overlayWidth("launch-controls"), right: overlayWidth("canvas-controls") };
+  const insets = { left: leftOverlayInset(), right: 0 };
   const units = camera.width / Math.max(1, svg.clientWidth);
   if (box.x >= camera.x + insets.left * units && box.x + box.width <= camera.x + camera.width - insets.right * units
       && box.y >= camera.y && box.y + box.height <= camera.y + camera.height) return;
@@ -2936,7 +3174,8 @@ function stepDrawingHistory(redo = false) {
   const state = from.pop();
   to.push(drawingHistoryState(state.label));
   const priorNesting = nestingSettings;
-  ({ placed, excluded, selection, nestingSettings, routeApplied, fabricNapReversed } = state);
+  ({ placed, excluded, selection, nestingSettings, routeApplied, wasteTrimEnabled, wasteTrimRange, passTrimRanges,
+    sp4Compensation, fabricNapReversed } = state);
   if (changesNap) napChangePending = true;
   if (fixedDesignWidth() && nestingSettings?.widthMm !== managedCut.widthMm) {
     nestingSettings = { ...(nestingSettings ?? priorNesting), widthMm: managedCut.widthMm, widthExplicit: true };
@@ -3233,13 +3472,22 @@ function showNestingFitError(details, blocking, settings) {
   setNestStatus(message, blocking, true, offerRotation);
 }
 
+function cutSettingsSnapshot() {
+  return {
+    ...(legacyCutSettings?.legacyTrim ? { skipTrimPasses: legacyCutSettings.skipTrimPasses } : { wasteTrimEnabled }),
+    ...(wasteTrimRange ? { wasteTrimRange } : passTrimRanges.length ? { passTrimRanges } : {}),
+    ...(legacyCutSettings?.legacySp4 ? {} : { sp4Compensation }),
+  };
+}
+
 function buildJob() {
   const paths = included();
   if (!paths.length) throw new Error("Добавьте хотя бы один контур к заданию.");
   return {
     paths, ...(machine.apiVersion >= 14 ? { optimize: routeApplied } : {}),
     ...(Number.isFinite(nestingSettings?.widthMm) ? { materialWidthMm: nestingSettings.widthMm } : {}),
-    materialMarginMm: nestingSettings?.marginMm ?? 0,
+    ...(Number.isFinite(nestingSettings?.marginMm) ? { materialMarginMm: nestingSettings.marginMm } : {}),
+    ...cutSettingsSnapshot(),
   };
 }
 
@@ -3288,6 +3536,7 @@ function workspaceSnapshot(paths = napPreviewOriginal ?? placed, excludedIndices
       route: routeApplied, routeApplied, join: $("optimize-join").checked,
       ...(fabricNapReversed ? { napReversed: true } : {}),
       ...(nestingSettings ? { nesting: nestingSettings } : {}),
+      ...cutSettingsSnapshot(),
     },
   };
 }
@@ -3446,9 +3695,21 @@ function applyWorkspace(response) {
   excluded = new Set(saved?.excluded || []);
   readOnlyLabelKeys = layoutReadOnly() ? originalLabelKeys(placed, excluded) : null;
   routeApplied = saved?.optimization.routeApplied ?? true;
+  const optimization = saved?.optimization ?? {};
+  const skipTrimPasses = optimization.skipTrimPasses ?? [];
+  const legacyTrim = typeof optimization.wasteTrimEnabled !== "boolean";
+  const legacySp4 = !Object.hasOwn(optimization, "sp4Compensation");
+  const frozenSettings = layoutReadOnly() || (!layoutPreparation() && (controllerRoll || currentUpload || runInProgress()));
+  legacyCutSettings = saved && frozenSettings && (legacyTrim || legacySp4)
+    ? { legacyTrim, legacySp4, skipTrimPasses } : null;
+  wasteTrimEnabled = optimization.wasteTrimEnabled ?? !skipTrimPasses.length;
+  wasteTrimRange = optimization.wasteTrimRange ?? null;
+  passTrimRanges = optimization.passTrimRanges ?? [];
+  sp4Compensation = optimization.sp4Compensation ?? null;
   $("optimize-join").checked = saved?.optimization.join ?? true;
   nestingSettings = saved?.optimization.nesting || null;
   cameraMode = view?.cameraMode ?? "work";
+  selectedCutPage = 1;
   updateOptimizationControls();
   updateDrawing({ edited: false });
   previewCutPage = view?.section ?? null;
@@ -3459,6 +3720,7 @@ function applyWorkspace(response) {
     camera = { x: view.focusX - width / 2, y: view.focusY - height / 2, width, height };
     drawCamera();
   }
+  return Boolean(source && !frozenSettings && !kitLayout() && (legacyTrim || legacySp4));
 }
 
 function resetCutPlan({ keepView = false } = {}) {
@@ -3522,14 +3784,24 @@ function requestCutPlan() {
         filename: source.filename,
       }, AbortSignal.any([controller.signal, AbortSignal.timeout(30_000)])), !layoutPreparation() && !napPreviewOriginal);
       if (epoch !== cutPlanEpoch) return null;
+      const trimStatus = passTrimPlanStatus(plan);
+      const sp4Unsupported = sp4PlanUnsupported(plan);
+      if (trimStatus || sp4Unsupported) {
+        plan.cutSettingsBlocked = true;
+        plan.canUpload = plan.canPrepareXiao = false;
+      }
       cutPlan = plan;
       pendingCanvasPlan = null;
       if (plan.planId !== transferChecklistPlanId) {
         transferChecklistPlanId = plan.planId;
         resetTransferChecklist();
       }
-      cutPlanError = plan.issues.map(({ message }) => message).join(" ");
+      cutPlanError = trimStatus === "unsupported" || sp4Unsupported
+        ? "Обновите Plotter и помощник, чтобы применить настройки раскроя."
+        : plan.issues.map(({ message }) => message).join(" ")
+          || (trimStatus ? "Проверьте общие границы поперечного реза в настройках проходов." : "");
       if (previewCutPage > plan.pages.length || plan.mode !== "roll") previewCutPage = null;
+      if (plan.mode === "roll" && plan.pages.length && !plan.pages[selectedCutPage - 1]) selectedCutPage = 1;
       warningIndices = new Set(plan.issues.flatMap(({ indices }) => indices.map((index) => includedIndices[index])));
       sectionByPath = indexCutSections(plan, includedIndices);
       drawingProgressModel = makeDrawingProgressModel(plan, includedIndices);
@@ -3613,6 +3885,7 @@ async function loadDrawing(file) {
     if (!box) throw new Error("В файле нет контуров.");
     clearSavedMeasurements();
     source = imported;
+    selectedCutPage = 1;
     partLegendSearch.value = "";
     setPartLegendExpanded(true);
     placed = imported.paths.map((path) => translatePath(path, 20 - box.minX, 20 - box.minY));
@@ -3622,6 +3895,11 @@ async function loadDrawing(file) {
     excluded = new Set();
     selection = new Set();
     routeApplied = true;
+    wasteTrimEnabled = true;
+    wasteTrimRange = null;
+    passTrimRanges = [];
+    sp4Compensation = null;
+    legacyCutSettings = null;
     drawingUndo.length = 0;
     drawingRedo.length = 0;
     updateDrawing({ keepView: false });
@@ -3789,7 +4067,7 @@ function changeMachineContext(isDemo, cutId = null) {
   cutProgress = null;
   restoredRunStatistics = null;
   trackedRun = readTrackedRun();
-  pagePickerPlan = null;
+  selectedCutPage = 1;
   transferChecklistPlanId = null;
   resetTransferChecklist();
   resetCutPlan();
@@ -3841,14 +4119,44 @@ function operationAllowed(action, allowPending = false) {
     && !live.stopAvailable && activeRun?.followupFeedPending !== true && !switchingMachineMode && !appUpdateInProgress();
   if (action !== "cut") return true;
   return Boolean(!cutWidthPending() && !jobError && !drawingLocked() && !cutPlacementPreviewActive() && !simulation.active
-    && currentUpload && cutPlan?.planId === currentUpload.planId && $("job-verified").checked);
+    && currentUpload && !cutPlan?.cutSettingsBlocked && cutPlan?.planId === currentUpload.planId && $("job-verified").checked);
+}
+
+function directLaunchPrerequisite() {
+  if (demoMode) return "";
+  if (centralMode && !companionConnected) {
+    return location.protocol === "http:"
+      ? "Этот сервер показывает раскладку без управления станком. Для запуска нажмите «Открыть панель станка»."
+      : "Подключите помощник Plotter на компьютере у станка для прямого запуска.";
+  }
+  if (machine.directUpload === false) {
+    return machine.uploadProfileIssue || "Для прямой загрузки нужен проверенный профиль одного листа Xiao.";
+  }
+  return "";
+}
+
+function rollResetAvailable(jobActive = runInProgress() || stopPending || Boolean(live.stopAvailable)) {
+  return Boolean(!jobActive && controllerRoll && ["completed", "cancelled", "unknown", "ready", "advance"].includes(controllerRoll.state));
+}
+
+function initialPassIssue(plan) {
+  if (controllerRoll || !plan?.canUpload || layoutPreparation() || layoutReadOnly()) return "";
+  const section = canvasSection(plan);
+  if (section?.kind !== "preview") return "";
+  const { page } = section;
+  if (page.canStart === false) return `Проход ${page.number} продолжает деталь. Выберите проход, с которого можно начать раскрой.`;
+  if (page.number > 1 && !(machine.apiVersion >= 17)) return "Эта версия плоттера запускает раскрой с первого прохода.";
+  if (page.number !== selectedCutPage) return "Выберите начальный проход стрелками, кнопкой с номером рядом со «Стартом» или меткой на схеме.";
+  return "";
 }
 
 function uploadPageNumber(plan = cutPlan) {
   if (cutWidthPending() || !plan?.canUpload) return null;
   if (controllerRoll) return controllerRoll.planId === plan.planId ? controllerRoll.nextPage : null;
+  if (initialPassIssue(plan)) return null;
   const page = plan.mode === "roll" && machine.apiVersion >= 17 ? selectedCutPage : 1;
-  return plan.pages[page - 1]?.canStart === false ? null : page;
+  const target = plan.pages[page - 1];
+  return target && target.canStart !== false ? page : null;
 }
 
 function needsPagePositionConfirmation(page) {
@@ -3859,36 +4167,6 @@ function needsPagePositionConfirmation(page) {
 
 function needsManualAutoRunConfirmation() {
   return machine.directRoll === true && machine.autoRunReadback === false;
-}
-
-function renderPagePicker(plan, roll, disabled) {
-  const picker = $("job-page");
-  const visible = Boolean(plan?.mode === "roll" && plan.canUpload && machine.apiVersion >= 17);
-  updateControl($("job-page-field"), "hidden", !visible);
-  if (visible && cutPlan && pagePickerPlan !== plan.planId) {
-    const preserved = plan.pages[selectedCutPage - 1];
-    selectedCutPage = preserved && preserved.canStart !== false ? preserved.number
-      : plan.pages.find((page) => page.canStart !== false)?.number ?? 1;
-    pagePickerPlan = plan.planId;
-    const total = plan.pages.length;
-    for (const [index, page] of plan.pages.entries()) {
-      const label = `Проход ${page.number} из ${total}${page.canStart === false ? " · продолжение" : ""}`;
-      if (picker.options[index]) updateControl(picker.options[index], "text", label);
-      else picker.add(new Option(label, page.number));
-    }
-    if (picker.options.length > total) picker.options.length = total;
-  }
-  const next = visible ? roll?.nextPage ?? roll?.page ?? selectedCutPage : null;
-  if (visible) {
-    updateControl(picker, "value", String(next));
-    for (const option of picker.options) {
-      updateControl(option, "disabled", !controllerRoll && plan.pages[Number(option.value) - 1]?.canStart === false);
-    }
-    updateControl(picker, "disabled", disabled || Boolean(controllerRoll));
-    updateControl(picker, "title", controllerRoll ? "В открытом сеансе следующий проход выбирается по ходу раскроя" : "");
-  }
-  shownCutPage = next;
-  updateCanvasSection();
 }
 
 function waitingForAutomaticAdvance() {
@@ -3973,9 +4251,6 @@ function renderControls() {
   const inProgress = runInProgress();
   const transferring = pendingCommand === "upload" || activeRun?.state === "transferring";
   const jobActive = inProgress || stopPending || Boolean(live.stopAvailable);
-  updateControl(demoSwitch, "disabled", Boolean(managedCut) || !canSwitchMachineMode());
-  updateAttribute(demoSwitch, "aria-checked", String(demoMode));
-  updateControl(demoSwitch, "title", demoMode ? "Вернуться к реальному станку" : "Включить виртуальный станок");
   const connectButton = $("connect-companion");
   const useLocalPanel = location.protocol === "http:";
   updateControl(connectButton, "hidden", !centralMode || companionConnected || demoMode);
@@ -3983,12 +4258,13 @@ function renderControls() {
   updateText(connectButton, useLocalPanel ? "Открыть панель станка"
     : companionConnecting ? "Подключаем…" : "Подключить помощник");
   const compensation = $("sp4-compensation");
-  const offset = machine.sp4LeftCompensationMm;
+  const pair = cutPlan?.sp4Compensation ?? sp4Compensation ?? automaticSp4Compensation();
   const activeOffset = !demoMode && (!centralMode || companionConnected) && machine.directUpload === true
-    && Number.isFinite(offset) && offset !== 0;
+    && validSp4Compensation(pair) && !cutPlan?.cutSettingsBlocked;
   updateControl(compensation, "hidden", !activeOffset);
   if (activeOffset) {
-    updateText(compensation, `Компенсация SP4 · ${formatFeedDistance.format(Math.abs(offset))} мм ${offset > 0 ? "влево" : "вправо"} по ходу реза`);
+    const signed = value => (value > 0 ? "+" : "") + formatFeedDistance.format(value);
+    updateText(compensation, `SP4 · по часовой ${signed(pair.clockwiseMm)} мм, против часовой ${signed(pair.counterclockwiseMm)} мм`);
   }
   renderLayoutStatistics();
   if (importing) {
@@ -4012,8 +4288,12 @@ function renderControls() {
   const armButton = $("arm-button");
   updateControl(armButton, "disabled", kitLayout() || (armed ? Boolean(activeHold) || ["arm", "new-cut"].includes(pendingCommand)
     : locked || !live.responded || live.busy || (!live.positionFresh && !inProgress)));
-  updateText(armButton, pendingCommand === "arm" ? "Включаем…" : armed ? "Отключить управление" : "Включить управление");
-  armButton.classList.toggle("armed", armed);
+  const enablingControl = pendingCommand === "arm";
+  const powerLabel = enablingControl ? "Включаем управление…" : armed ? "Отключить управление" : "Включить управление";
+  updateAttribute(armButton, "aria-label", powerLabel);
+  updateControl(armButton, "title", armButton.disabled && !enablingControl
+    ? $("machine-state-label").textContent : powerLabel);
+  updateAttribute(armButton, "aria-busy", String(enablingControl));
   updateAttribute(armButton, "aria-pressed", String(armed));
   updateControl($("motion-verification"), "hidden", !needsMotionVerification());
   updateControl($("verify-stop-button"), "disabled", !armed || locked || !live.responded || live.busy || machine.persistentControl !== true);
@@ -4033,8 +4313,10 @@ function renderControls() {
   updateControl($("move-to-submit"), "disabled", !canMoveTo);
   const pause = $("pause-button");
   const stop = $("cancel-button");
-  updateAttribute(pause, "data-operation", activeRun?.state === "paused" ? "resume-cut" : "pause-cut");
-  updateText(pause.querySelector("span"), pause.dataset.operation === "resume-cut" ? "Продолжить" : "Пауза");
+  const paused = activeRun?.state === "paused";
+  updateAttribute(pause, "data-operation", paused ? "resume-cut" : "pause-cut");
+  updateAttribute(pause.querySelector("use"), "href", paused ? "#i-play" : "#i-pause");
+  updateText(pause.querySelector("span"), paused ? "Продолжить" : "Пауза");
   for (const button of operationButtons) updateControl(button, "disabled", !operationAllowed(button.dataset.operation));
   updateControl(pause, "hidden", !inProgress || !["running", "pausing", "paused", "resuming"].includes(activeRun?.state));
   updateControl(stop, "hidden", !jobActive);
@@ -4088,20 +4370,18 @@ function renderLayoutActions({ importing = drawingLocked(), locked = busy(), inP
   const displayedPlan = cutPlan ?? pendingCanvasPlan;
   const planPending = !cutPlan && Boolean(includedBounds) && !cutPlanError;
   updateControl($("simulation-button"), "disabled", (importing && !layoutReadOnly()) || partMoving || stopPending || Boolean(currentUpload) || Boolean(jobError)
-    || widthPending || planPending || !includedBounds || Boolean(cutPlan && !cutPlan.pages.length));
+    || widthPending || planPending || !includedBounds || Boolean(cutPlan && (!cutPlan.pages.length || cutPlan.cutSettingsBlocked)));
   const uploadButton = $("controller-upload-button");
   const advanceButton = $("roll-advance-button");
   const roll = controllerRoll?.planId === displayedPlan?.planId ? controllerRoll : null;
-  renderPagePicker(displayedPlan, roll, importing || partMoving || !cutPlan || locked || Boolean(currentUpload));
+  updateCanvasSection();
   const directRoll = cutPlan?.mode === "roll" && cutPlan.canUpload && machine.directRoll === true;
-  const waitingForAdvance = roll?.state === "advance";
   const visibleUploadPage = uploadPageNumber(displayedPlan);
+  const blockedInitialPass = initialPassIssue(cutPlan);
   const manualAutoRun = Boolean(visibleUploadPage && !currentUpload && !jobActive && needsManualAutoRunConfirmation());
-  const canResetRoll = Boolean(controllerRoll && ["completed", "cancelled", "unknown", "ready", "advance"].includes(controllerRoll.state));
   updateControl($("manual-auto-run"), "hidden", !manualAutoRun);
   updateControl($("manual-auto-run-off"), "disabled", importing || partMoving || !cutPlan || locked || !live.responded || live.busy);
-  updateControl($("roll-reset"), "hidden", !canResetRoll || jobActive);
-  updateControl($("job-pass-frame"), "hidden", $("job-page-field").hidden && $("launch-pass-navigation").hidden && $("roll-reset").hidden);
+  updateControl($("roll-reset"), "hidden", !rollResetAvailable(jobActive));
   updateControl($("roll-reset"), "disabled", !armed || locked || importing || live.busy || !live.positionFresh || stopNeedsVerification || coordinateMoveBlocksControl());
   updateText($("roll-reset"), roll?.state === "ready" && !roll.completedPages && !cutPlan?.hasContinuations
     ? "Сменить начальный проход" : "Начать раскрой заново");
@@ -4113,11 +4393,12 @@ function renderLayoutActions({ importing = drawingLocked(), locked = busy(), inP
   updateText(uploadButton.querySelector("span"), transferring ? "Загрузка…" : "Старт");
   const canDownloadXiao = !widthPending && !jobError && cutPlan?.canPrepareXiao === true;
   const useXiao = canDownloadXiao && !currentUpload && !cutPlan.canUpload;
+  const launchPrerequisite = useXiao ? directLaunchPrerequisite() : "";
   const showAdvance = !widthPending && waitingForAutomaticAdvance() && !jobActive && !layoutPreparation() && !layoutReadOnly();
   updateControl(advanceButton, "hidden", !showAdvance);
   updateControl(advanceButton, "disabled", !showAdvance || !uploadAllowed({ forAdvance: true }));
   updateText(advanceButton, pendingCommand === "advance-roll" ? "Подтягиваем полотно…" : "Подтянуть следующий проход");
-  updateControl(uploadButton, "hidden", (!visibleUploadPage && !currentUpload && !transferring)
+  updateControl(uploadButton, "hidden", (!visibleUploadPage && !blockedInitialPass && !launchPrerequisite && !currentUpload && !transferring)
     || showAdvance || jobActive || ["cut", "new-cut"].includes(pendingCommand));
   updateControl($("job-prepare-actions"), "hidden", uploadButton.hidden && advanceButton.hidden);
   const xiaoOpen = $("prepare-xiao-open");
@@ -4138,7 +4419,8 @@ function renderLayoutActions({ importing = drawingLocked(), locked = busy(), inP
   else if (stopPending) status = "Отправляем команду остановки…";
   else if (pendingCommand === "cut") status = "Запускаем раскрой…";
   else if (transferring) status = "Передача чертежа…";
-  else if (inProgress) status = runLabels[live.externalMotion || activeRun?.state] || "Проверьте штатный пульт";
+  else if (inProgress) status = $("run-panel").hidden
+    ? runLabels[live.externalMotion || activeRun?.state] || "Проверьте штатный пульт" : "";
   else if (stopNeedsVerification) status = "Ожидаем подтверждение остановки";
   else if (widthPending && includedBounds) status = "Укажите ширину полотна и выполните автораскладку всех деталей.";
   else if (machine.verifiedJobUpload === false) status = "Перезапустите локальный сервер плоттера";
@@ -4148,13 +4430,10 @@ function renderLayoutActions({ importing = drawingLocked(), locked = busy(), inP
   else if (!cutPlan) status = "Обновляем расчёт раскладки…";
   else if (controllerRoll && !roll) status = "На станке открыт другой рулон. Завершите его сеанс перед загрузкой.";
   else if (currentUpload) status = "";
-  else if (roll?.state === "completed") status = `Раскрой завершён · ${roll.completedPages} из ${roll.pages - (roll.firstPage ?? 1) + 1} проходов`;
-  else if (cutProgress?.state === "completed" && cutProgress.planId === cutPlan.planId) status = "Раскрой завершён";
-  else if (roll?.state === "cancelled" || roll?.state === "unknown") status = `Сверьте проход ${roll.page} и положение ткани перед продолжением.`;
-  else if (waitingForAdvance && showAdvance) status = `Проход ${roll.page} завершён. Протяжка на ${formatFeedDistance.format(roll.feedAfterMm)} мм.`;
-  else if (waitingForAdvance && roll.materialAdvanced) status = `Полотно подтянуто. Проход ${roll.nextPage} готов к запуску.`;
-  else if (waitingForAdvance) status = `Проход ${roll.page} завершён. Следующий проход — ${roll.nextPage}.`;
+  else if (["completed", "cancelled", "unknown", "advance"].includes(roll?.state)
+      || cutProgress?.state === "completed" && cutProgress.planId === cutPlan.planId) status = "";
   else if (useXiao && cutPlan.uploadIssue) status = cutPlan.uploadIssue;
+  else if (launchPrerequisite) status = launchPrerequisite;
   else if (useXiao && demoMode) status = "Раскладка доступна для скачивания в DXF.";
   else if (useXiao && [...sectionByPath.values()].includes(null)) {
     status = !machine.continuousRoll ? "Для продолжения длинных деталей обновите локальный сервер. Также можно открыть цельную раскладку в Xiao."
@@ -4162,11 +4441,12 @@ function renderLayoutActions({ importing = drawingLocked(), locked = busy(), inP
   }
   else if (useXiao) status = "Откройте раскладку в Xiao для отправки и запуска.";
   else if (cutPlan.mode === "roll" && !directRoll) status = "Обновите локальный сервер для запуска по проходам.";
+  else if (blockedInitialPass) status = blockedInitialPass;
   else if (uploadUncertain) status = "Предыдущая передача не подтверждена";
   else if (!cutPlan.canUpload) status = "Проверьте профиль передачи Xiao";
   else if (!live.responded) status = "Нет связи со станком";
   else if (live.busy) status = "Контроллер занят";
-  else if (!armed) status = "Включите управление для загрузки";
+  else if (!armed) status = "";
   else if (live.autoRunOff === false) status = "Выключите Auto Run на штатном пульте";
   else if (manualAutoRun && !$("manual-auto-run-off").checked) status = "Отметьте проверку Auto Run для загрузки";
   else if (!manualAutoRun && machine.autoRunReadback === false) status = "Чтение Auto Run для платы ещё не настроено";
@@ -4174,22 +4454,8 @@ function renderLayoutActions({ importing = drawingLocked(), locked = busy(), inP
   else status = live.uploadUnavailableReason || "";
   const statusLabel = $("loaded-job");
   updateText(statusLabel, status);
-  updateControl(statusLabel, "hidden", !status && !includedBounds);
-  statusLabel.classList.toggle("has-layout", Boolean(includedBounds));
+  updateControl(statusLabel, "hidden", !status);
   updateControl(uploadButton, "title", uploadButton.disabled ? status : "Подтвердить и запустить раскрой");
-  const identity = $("job-identity");
-  const orderLabel = launchOrderLabel();
-  const title = managedCut ? (launchLayoutName() || orderLabel || "Раскрой") : importedLayoutName(source?.filename);
-  updateText(identity, title);
-  updateControl(identity, "title", identity.textContent);
-  updateControl(identity, "hidden", !identity.textContent);
-  const detail = $("job-detail");
-  const dimensions = includedBounds
-    ? `${number(includedBounds.maxY - includedBounds.minY)} × ${number(includedBounds.maxX - includedBounds.minX)} мм` : "";
-  const passes = $("job-page-field").hidden && $("launch-pass-navigation").hidden && displayedPlan?.pages.length
-    ? `проходов: ${displayedPlan.pages.length}` : "";
-  updateText(detail, [orderLabel !== title ? orderLabel : "", dimensions, passes].filter(Boolean).join(" · "));
-  updateControl(detail, "hidden", !detail.textContent);
 }
 
 function renderClamp() {
@@ -4226,6 +4492,19 @@ function renderVacuum() {
     : vacuumEnabled ? "Вакуум включён. Выключить вакуум." : "Вакуум выключен. Включить вакуум.");
 }
 
+function runTransitionStatus(roll) {
+  if (roll?.planId !== cutPlan?.planId) return "";
+  if (roll?.state === "cancelled" || roll?.state === "unknown") {
+    return "Сверьте проход и положение ткани перед продолжением.";
+  }
+  if (roll?.state !== "advance") return "";
+  if (roll.materialAdvanced) return "Полотно подтянуто. Можно запускать следующий проход.";
+  if (waitingForAutomaticAdvance()) {
+    return "Протяжка полотна на " + formatFeedDistance.format(roll.feedAfterMm) + " мм.";
+  }
+  return "Подтяните полотно и совместите начало следующего прохода с рабочим нулём.";
+}
+
 function renderRun() {
   const run = activeRun;
   const partCounts = renderCutProgress();
@@ -4233,28 +4512,28 @@ function renderRun() {
     : machine.liveCutProgress !== true && Number.isFinite(run?.startedAt) && run.state !== "idle"
       && (Boolean(run.startedReceipt) || (trackedRun?.startedAt === run.startedAt && trackedRun.filename === run.filename));
   const panel = $("run-panel");
-  updateControl(panel, "hidden", !started);
+  updateControl(panel, "hidden", !started && !rollResetAvailable());
   if (panel.hidden) return;
-  const state = live.externalMotion || cutProgress?.state || run?.state;
+  const state = live.externalMotion || cutProgress?.state || (started ? run?.state : controllerRoll?.state);
   const label = state === "advance" ? "Смена прохода"
     : demoMode && (!runLabels[state] || state === "unknown") ? "Состояние не подтверждено"
     : runLabels[state] || "Сверьте пульт";
   updateText($("run-state"), label);
   updateAttribute($("run-state"), "data-state", state || "");
-  renderRunStatistics(run ?? cutProgress);
+  updateControl($("run-statistics"), "hidden", !started);
+  if (started) renderRunStatistics(run ?? cutProgress);
+  const transition = runTransitionStatus(controllerRoll);
+  updateText($("run-transition-status"), transition);
+  updateControl($("run-transition-status"), "hidden", !transition);
   const page = cutProgress ?? controllerRoll ?? run;
   updateText($("run-page"), page?.page ? `${page.state === "advance" ? page.page + 1 : page.page} из ${page.pages}` : "—");
   updateText($("run-done"), partCounts ? `${partCounts.count} из ${partCounts.total}` : "—");
 }
 
 function renderLive() {
-  const state = $("machine-state");
-  const link = live.busy ? "busy" : live.responded ? "connected" : liveObserved ? "offline" : "";
-  updateControl(state, "className", ("machine-state " + link).trim());
-  updateControl(state, "title", live.message || "");
-  updateText($("machine-state-label"), live.busy ? "Контроллер занят" : live.responded ? "На связи"
-    : liveObserved ? "Нет связи" : "Проверяем связь");
-  updateText($("machine-address"), demoMode ? "Виртуальный станок" : live.ip || machine.ip || "—");
+  const connection = live.busy ? "Контроллер занят" : live.responded ? "На связи"
+    : liveObserved ? "Нет связи" : "Проверяем связь";
+  updateText($("machine-state-label"), demoMode ? "Виртуальный станок · " + connection : connection);
   renderHead();
   renderRun();
   renderControls();
@@ -4931,12 +5210,16 @@ async function clearForNewCut() {
     drawingUndo.length = 0;
     drawingRedo.length = 0;
     routeApplied = true;
+    wasteTrimEnabled = true;
+    wasteTrimRange = null;
+    passTrimRanges = [];
+    sp4Compensation = null;
+    legacyCutSettings = null;
     nestingSettings = null;
     nestBlocking = [];
     $("optimize-join").checked = true;
     cameraMode = "work";
     selectedCutPage = 1;
-    pagePickerPlan = null;
     transferChecklistPlanId = null;
     resetTransferChecklist();
     clearCurrentUpload();
@@ -5202,7 +5485,6 @@ $("release-notes-dialog").addEventListener("close", () => {
 newCutDialog.addEventListener("close", () => {
   if (newCutDialog.returnValue === "confirm") void clearForNewCut();
 });
-demoSwitch.addEventListener("click", () => { if (!managedCut) void toggleDemoMode(); });
 $("arm-button").addEventListener("click", () => void armControl());
 $("connect-companion").addEventListener("click", () => {
   if (location.protocol === "http:") window.open(companionAddress + "/", "_blank", "noopener");
@@ -5211,15 +5493,6 @@ $("connect-companion").addEventListener("click", () => {
 $("verify-stop-button").addEventListener("click", () => void verifyStop());
 $("simulation-button").addEventListener("click", () => void playSimulation());
 $("run-acknowledge").addEventListener("click", () => void runControllerOperation("acknowledge-run"));
-$("job-page").addEventListener("change", (event) => {
-  selectedCutPage = Number(event.currentTarget.value);
-  previewCutPage = null;
-  resetTransferChecklist();
-  renderControls();
-});
-$("launch-next-pass").addEventListener("click", () => {
-  if (canShowNextLaunchPass()) navigateCanvasSection(1);
-});
 $("manual-auto-run-off").addEventListener("change", renderControls);
 $("roll-reset").addEventListener("click", openRollResetDialog);
 rollResetDialog.addEventListener("close", () => {
@@ -5341,9 +5614,47 @@ $("measurement-list").addEventListener("click", (event) => {
   if (button) removeMeasurement(button);
 });
 $("fit-tool").addEventListener("click", () => fitCamera("overview"));
-$("section-focus").addEventListener("click", () => fitCamera());
+$("section-focus").addEventListener("click", focusCanvasSection);
 $("section-prev").addEventListener("click", () => navigateCanvasSection(-1));
 $("section-next").addEventListener("click", () => navigateCanvasSection(1));
+$("section-settings-toggle").addEventListener("click", openPassTrimDialog);
+$("section-settings-form").addEventListener("submit", applyPassTrimSettings);
+for (const id of ["section-settings-close", "section-settings-cancel"]) {
+  $(id).addEventListener("click", () => passTrimDialog.close());
+}
+passTrimDialog.addEventListener("close", () => {
+  if (!passTrimDialog.open) passTrimDialogContext = null;
+});
+$("section-trim-toggle").addEventListener("change", () => {
+  setPassTrimError();
+  renderPassTrimDialog();
+});
+$("section-trim-reset").addEventListener("click", () => {
+  const draft = passTrimDialogContext;
+  draft.reset = true;
+  fillPassTrimRange(draft.defaultRange);
+  setPassTrimError();
+});
+$("section-sp4-reset").addEventListener("click", () => {
+  passTrimDialogContext.resetSp4 = true;
+  fillSp4Compensation(sp4Compensation ? automaticSp4Compensation() : passTrimDialogContext.openingSp4);
+  setPassTrimError();
+  renderPassTrimDialog();
+});
+for (const id of ["section-sp4-cw", "section-sp4-ccw"]) {
+  $(id).addEventListener("input", () => {
+    passTrimDialogContext.editedSp4 = true;
+    passTrimDialogContext.resetSp4 = false;
+    setPassTrimError();
+    renderPassTrimDialog();
+  });
+}
+for (const id of ["section-trim-left", "section-trim-right"]) {
+  $(id).addEventListener("input", () => {
+    passTrimDialogContext.reset = false;
+    setPassTrimError();
+  });
+}
 const pageAnnotations = $("page-annotation-layer");
 pageAnnotations.addEventListener("click", (event) => {
   const tag = event.target.closest("[data-canvas-page]");
@@ -6577,6 +6888,7 @@ async function navigateLayout(next, { resume = false } = {}) {
     await toggleDemoMode();
     if (demoMode !== (next.mode === "demo")) throw new Error("Не удалось переключить режим плоттера.");
   }
+  let upgradePassSettings = false;
   setPending("open-layout");
   try {
     if (!next) {
@@ -6652,7 +6964,7 @@ async function navigateLayout(next, { resume = false } = {}) {
       cutProgress = controllerRoll = null;
     }
     if (Object.hasOwn(response, "roll")) applyJobStatus(response);
-    applyWorkspace(response);
+    upgradePassSettings = applyWorkspace(response);
     setSaveError(kitLayout() && response.saved && !response.valid
       ? "Состав или чертежи комплекта изменились. Разложите детали заново." : "");
     requestAnimationFrame(() => resizeCamera({ keepView: true }));
@@ -6660,6 +6972,7 @@ async function navigateLayout(next, { resume = false } = {}) {
   } finally {
     restoringWorkspace = false;
     setPending(null);
+    if (upgradePassSettings) scheduleWorkspaceSave();
     renderControls();
   }
 }

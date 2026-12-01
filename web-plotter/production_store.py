@@ -543,6 +543,8 @@ def cut_with_statistics(row, *, released=True):
 
 
 def check_composition(draft, cut):
+    if not cut["partCount"]:
+        raise ValueError("В составе раскроя нет доступных деталей.")
     excluded = set(draft["excluded"])
     actual = {path.get("partNumber") for index, path in enumerate(draft["paths"])
               if index not in excluded and path["closed"]}
@@ -552,7 +554,7 @@ def check_composition(draft, cut):
 
 def cut_data(cut, **changes):
     fields = ("name", "widthMm", "members", "prepared", "partCount", "released", "operatorAssignedWidth",
-              "partRegistryIds", "partPairs")
+              "partRegistryIds", "partPairs", "operatorRevisionFloor")
     return {**{field: cut[field] for field in fields if field in cut}, **changes}
 
 
@@ -1462,6 +1464,8 @@ class ProductionStore:
             if (kind == "part" and old and old["paths"] != data["paths"]
                     and same_part_geometry(old["paths"], data["paths"])):
                 self.preserve_centered_kit_layouts(db, old)
+            if kind == "kit" and old and old["members"] != data["members"]:
+                self.refresh_draft_kit_cuts(db, record_id)
             if "model3d" in payload:
                 if not allow_3d or kind != "drawing":
                     raise ValueError("Модель можно сохранить в локальном чертеже.")
@@ -2200,8 +2204,9 @@ class ProductionStore:
 
     def order_with_cuts(self, db, header):
         cuts = self.cuts(db, header["id"])
-        return {**header, "cuts": [{key: value for key, value in cut.items() if key not in ("partRegistryIds", "partPairs")}
-                                    for cut in cuts], "stats": summarize_cuts(cuts)}
+        private_fields = {"partRegistryIds", "partPairs", "operatorRevisionFloor"}
+        return {**header, "cuts": [{key: value for key, value in cut.items() if key not in private_fields}
+                                   for cut in cuts], "stats": summarize_cuts(cuts)}
 
     def orders(self, order_id=None, *, published_only=False):
         with self.connect() as db:
@@ -2230,6 +2235,37 @@ class ProductionStore:
                 order["stats"] = summarize_cuts(order["materials"])
             return {"orders": list(orders.values())}
 
+    def rebuild_draft_cut(self, db, cut, amount, *, allow_empty=False):
+        records = {}
+        paths = self.expand_parts(db, cut["members"], amount, active_only=True, part_records=records)
+        if not paths and not allow_empty:
+            raise ValueError("В составе раскроя нет доступных деталей.")
+        cut_id = cut["id"]
+        workspace = new_workspace(paths, f"cut-{cut_id}.dxf", cut["widthMm"])
+        record = self.put_workspace(db, cut_id, "design", workspace, self.find_workspace(db, cut_id, "design"))
+        data = cut_data(cut, prepared=False, released=False, partCount=len(records),
+                        partRegistryIds={number: part["id"] for number, part in records.items()}, partPairs={})
+        db.execute("UPDATE cuts SET revision=revision+1, data=? WHERE id=?", (encode(data), cut_id))
+        db.execute("DELETE FROM workspaces WHERE cut_id=? AND mode IN ('operator','demo')", (cut_id,))
+        self.refresh_cut_statistics(db, {**cut, **data}, "design", record)
+
+    def refresh_draft_kit_cuts(self, db, kit_id):
+        rows = db.execute("""
+            SELECT cuts.*, COALESCE(json_extract(orders.data, '$.quantity'), 1) AS order_quantity
+            FROM cuts JOIN orders ON orders.id=cuts.order_id
+            WHERE orders.published=0 AND cuts.status='pending'
+              AND COALESCE(json_extract(orders.data, '$.deleted'), 0)=0
+              AND EXISTS (SELECT 1 FROM json_each(cuts.data, '$.members') AS member
+                          WHERE json_extract(member.value, '$.id')=?)
+            """, (kit_id,)).fetchall()
+        affected_orders = set()
+        for row in rows:
+            cut = row_data(row)
+            self.rebuild_draft_cut(db, cut, cut["order_quantity"], allow_empty=True)
+            affected_orders.add(cut["order_id"])
+        db.executemany("UPDATE orders SET revision=revision+1 WHERE id=?",
+                       ((order_id,) for order_id in affected_orders))
+
     def save_order(self, payload):
         with self.connect(write=True) as db:
             order_id = payload.get("id")
@@ -2252,19 +2288,7 @@ class ProductionStore:
                 if cuts and old["modelId"] != model_id:
                     raise ValueError("Чтобы изменить изделие, сначала удалите пункты раскроя этого наряда.")
                 for cut in cuts:
-                    records = {}
-                    paths = self.expand_parts(db, cut["members"], amount, active_only=True, part_records=records)
-                    if not paths:
-                        raise ValueError("В составе раскроя нет доступных деталей.")
-                    cut_id = cut["id"]
-                    workspace = new_workspace(paths, f"cut-{cut_id}.dxf", cut["widthMm"])
-                    record = self.put_workspace(db, cut_id, "design", workspace, self.find_workspace(db, cut_id, "design"))
-                    db.execute("UPDATE cuts SET revision=revision+1, data=? WHERE id=?",
-                               (encode(cut_data(cut, prepared=False, released=False, partCount=paths[-1]["partNumber"],
-                                                partRegistryIds={number: part["id"] for number, part in records.items()},
-                                                partPairs={})), cut_id))
-                    self.refresh_cut_statistics(db, {**cut, "prepared": False}, "design", record)
-                self.clear_operator_workspaces(db, order_id)
+                    self.rebuild_draft_cut(db, cut, amount)
             data = {**order_metadata(payload, old), "modelId": model_id, "modelName": model_name, "quantity": amount}
             if old is None:
                 order_id = uid()
@@ -2353,6 +2377,8 @@ class ProductionStore:
                         db.execute("INSERT INTO cuts VALUES (?, ?, ?, 1, 'pending', ?)",
                                    (cut_id, order["id"], position, encode(data)))
                     else:
+                        if "operatorRevisionFloor" in old:
+                            data["operatorRevisionFloor"] = old["operatorRevisionFloor"]
                         db.execute("UPDATE cuts SET revision=revision+1, data=? WHERE id=?",
                                    (encode(data), cut_id))
                         db.execute("DELETE FROM workspaces WHERE cut_id=? AND mode IN ('operator','demo')", (cut_id,))
@@ -2484,8 +2510,10 @@ class ProductionStore:
         if mode in ("design", "preview"):
             record = base
         else:
-            record = self.find_workspace(db, cut["id"], mode) or {"revision": 0, "cutRevision": base["cutRevision"],
-                                                                  "workspace": base["workspace"]}
+            floor = cut.get("operatorRevisionFloor", 0)
+            record = self.find_workspace(db, cut["id"], mode) or {
+                "revision": floor, "cutRevision": max(floor, base["cutRevision"]), "workspace": base["workspace"],
+            }
         record = self.restore_workspace_part_labels(db, cut, order, record)
         fields = ("id", "number", "designation", "modelName", "productDrawing", "placedAt")
         pairs = self.cut_part_pairs(db, cut, order)
@@ -2586,6 +2614,30 @@ class ProductionStore:
                 raise WorkspaceConflict("Этот пункт не ожидает отправки оператору.")
             pairing = self.live_order_part_pairs(db, order, self.cuts(db, order["id"]))
             self.verify_cut(db, cut, verify_layout, pairing[cut["id"]])
+            db.execute("UPDATE orders SET revision=revision+1 WHERE id=?", (order["id"],))
+            return self.order_with_cuts(db, self.order_header(db, order["id"]))
+
+    def reopen_cut(self, payload):
+        with self.connect(write=True) as db:
+            order = self.order_header(db, payload.get("orderId"))
+            check_revision(payload.get("orderRevision"), order["revision"])
+            cut = self.cut_record(db, payload.get("id"))
+            if cut["order_id"] != order["id"]:
+                raise ValueError("Эта раскладка относится к другому наряду.")
+            if not order["published"] or not cut["released"] or cut["status"] != "pending":
+                raise WorkspaceConflict("Вернуть на доработку можно только отправленный пункт, раскрой которого не начат.")
+            cut_id = cut["id"]
+            # A stale operator or demo tab must stay stale after the designer sends the cut again.
+            maximum = db.execute("SELECT MAX(MAX(revision, cut_revision)) FROM workspaces WHERE cut_id=?",
+                                 (cut_id,)).fetchone()[0]
+            floor = max(maximum or 0, cut.get("operatorRevisionFloor", 0)) + 1
+            data = cut_data(cut, released=False, operatorRevisionFloor=floor)
+            if data.pop("operatorAssignedWidth", False):
+                data.update(widthMm=None, prepared=False)
+            db.execute("UPDATE cuts SET revision=revision+1, data=? WHERE id=?", (encode(data), cut_id))
+            db.execute("DELETE FROM workspaces WHERE cut_id=? AND mode IN ('operator','demo')", (cut_id,))
+            record = self.find_workspace(db, cut_id, "design")
+            self.refresh_cut_statistics(db, {**cut, **data}, "design", record)
             db.execute("UPDATE orders SET revision=revision+1 WHERE id=?", (order["id"],))
             return self.order_with_cuts(db, self.order_header(db, order["id"]))
 

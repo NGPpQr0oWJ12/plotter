@@ -12,6 +12,25 @@ def rectangle(x0, y0, x1, y1, layer="Крой"):
 
 
 class CutPlanTests(unittest.TestCase):
+    def test_independent_compensation_is_applied_once_before_splitting_all_passes(self):
+        cw = rectangle(10, 10, 245, 20)
+        cw["points"].reverse()
+        ccw = rectangle(20, 40, 235, 50)
+        mark = {"points": [[50, 9], [50, 11]], "notch": True}
+        plan = prepare_cut_plan({"paths": [cw, ccw, mark], "optimize": False}, 100, 100, 1, sp4_compensation={
+            "clockwiseMm": 2, "counterclockwiseMm": -1,
+        })
+        self.assertFalse(plan["issues"])
+        self.assertEqual(len(plan["pages"]), 3)
+        for index, bounds in ((0, (8, 8, 247, 22)), (1, (21, 41, 234, 49))):
+            sections = [[point for path in page["paths"] if path["index"] == index for point in path["points"]]
+                        for page in plan["pages"]]
+            self.assertTrue(all(sections))
+            xs, ys = zip(*(point for section in sections for point in section))
+            self.assertEqual((min(xs), min(ys), max(xs), max(ys)), bounds)
+        self.assertEqual([path["points"] for page in plan["pages"] for path in page["paths"] if path["index"] == 2],
+                         [mark["points"]])
+
     def test_compensated_perimeter_keeps_its_direction_on_every_pass(self):
         # The long edges must traverse both feed seams in opposite directions.
         for clockwise in (True, False):
@@ -76,11 +95,11 @@ class CutPlanTests(unittest.TestCase):
         self.assertEqual([page["paths"] for page in plan["pages"]], [page["paths"] for page in baseline["pages"]])
         self.assertEqual(plan["material"], baseline["material"])
         self.assertEqual([path["points"] for path in first["wasteTrim"]["paths"]],
-                         [[[99, -30], [99, 10]], [[99, 40], [99, 1420]]])
+                         [[[99, -50], [99, 10]], [[99, 40], [99, 1480]]])
         trim, = last["wasteTrim"]["paths"]
-        self.assertEqual(trim["points"], [[230, -30], [230, 1420]])
+        self.assertEqual(trim["points"], [[230, -50], [230, 1480]])
 
-        for height, fabric in ((1400, 1380), (1650, 1450)):
+        for height, fabric in ((1400, 1380), (1650, 1520)):
             with self.subTest(height=height, fabric=fabric):
                 supported_job = {**job, "materialWidthMm": fabric}
                 plan = prepare_cut_plan(supported_job, 100, height, 1, extended_waste_trim=True)
@@ -107,18 +126,185 @@ class CutPlanTests(unittest.TestCase):
         self.assertGreater(plan["estimatedSeconds"], baseline["estimatedSeconds"])
 
     def test_waste_trim_can_meet_cut_edge_but_never_overlaps_it(self):
-        for cut_edge, next_edge in ((99, 110), (65, 95), (65, 95.0006)):
-            with self.subTest(cut_edge=cut_edge, next_edge=next_edge):
-                job = {"paths": [rectangle(10, 10, cut_edge, 40), rectangle(next_edge, 10, 140, 40)],
-                       "materialWidthMm": 70}
-                page = prepare_cut_plan(job, 100, 80, 1)["pages"][0]
-                lower, upper = [path["points"] for path in page["wasteTrim"]["paths"]]
-                if cut_edge == 99:
-                    self.assertEqual((lower, upper), ([[99, 0], [99, 10]], [[99, 40], [99, 70]]))
-                else:
-                    self.assertEqual(page["endX"], next_edge)
-                    self.assertLess(lower[1][1], 10)
-                    self.assertGreater(upper[0][1], 40)
+        job = {"paths": [rectangle(10, 10, 99, 40), rectangle(110, 10, 140, 40)], "materialWidthMm": 70}
+        page = prepare_cut_plan(job, 100, 80, 1)["pages"][0]
+        lower, upper = [path["points"] for path in page["wasteTrim"]["paths"]]
+        self.assertEqual((lower, upper), ([[99, 0], [99, 10]], [[99, 40], [99, 70]]))
+
+    def test_interpass_boundary_and_waste_trim_reserve_the_configured_leading_margin(self):
+        for next_edge in (95, 95.0006, 101):
+            with self.subTest(next_edge=next_edge):
+                paths = [rectangle(10, 10, 65, 40), rectangle(next_edge, 10, 140, 40)]
+                job = {"paths": paths, "materialWidthMm": 70, "materialMarginMm": 20, "optimize": False}
+                page, next_page = prepare_cut_plan(job, 100, 80, 1)["pages"]
+                baseline = prepare_cut_plan({"paths": paths, "optimize": False}, 100, 80, 1)["pages"]
+                self.assertEqual((page["endX"], page["feedAfterMm"]), (next_page["startX"],) * 2)
+                self.assertGreaterEqual(next_edge - next_page["startX"], job["materialMarginMm"])
+                self.assertAlmostEqual(next_edge - next_page["startX"], job["materialMarginMm"], delta=.001)
+                self.assertEqual([page["paths"], next_page["paths"]], [pass_["paths"] for pass_ in baseline])
+                trim, = page["wasteTrim"]["paths"]
+                (start_x, start_y), (end_x, end_y) = trim["points"]
+                self.assertEqual((end_x, start_y, end_y), (start_x, 0, 70))
+                effective_x = float(xiao_coordinates(start_x, 0)[0]) - COORDINATE_OFFSET_MM
+                self.assertGreater(effective_x, 65)
+                self.assertGreaterEqual(next_edge - effective_x, job["materialMarginMm"])
+                self.assertAlmostEqual(next_edge - effective_x, job["materialMarginMm"], delta=.002)
+
+    def test_interpass_allowance_uses_the_design_edge_with_knife_compensation(self):
+        job = {"paths": [rectangle(10, 10, 65, 40), rectangle(95, 10, 140, 40)],
+               "materialWidthMm": 70, "materialMarginMm": 7}
+        compensation = 1.5
+        page, next_page = prepare_cut_plan(job, 100, 80, 1, knife_compensation_mm=compensation)["pages"]
+        self.assertEqual((page["feedAfterMm"], next_page["startX"]), (89.5, 89.5))
+        trim, = page["wasteTrim"]["paths"]
+        effective_x = float(xiao_coordinates(trim["points"][0][0], 0)[0]) - COORDINATE_OFFSET_MM
+        self.assertGreaterEqual(95 - effective_x - compensation, job["materialMarginMm"])
+
+    def test_interpass_trim_reserves_margin_before_a_new_outline_that_spans_passes(self):
+        job = {"paths": [rectangle(10, 10, 65, 40), rectangle(99, 10, 250, 40)],
+               "materialWidthMm": 70, "materialMarginMm": 20}
+        plan = prepare_cut_plan(job, 100, 80, 1)
+        first, following, last = plan["pages"]
+        self.assertEqual(following["startX"], 99)
+        self.assertFalse(following["paths"][0]["closed"])
+        trim, = first["wasteTrim"]["paths"]
+        self.assertAlmostEqual(99 - trim["points"][0][0], 20, delta=.002)
+        self.assertTrue(last["wasteTrim"]["enabled"])
+
+    def test_shifted_interpass_waste_trim_still_protects_the_preceding_part(self):
+        job = {"paths": [rectangle(10, 10, 95, 40), rectangle(95, 10, 140, 40)], "materialWidthMm": 70}
+        page = prepare_cut_plan(job, 100, 80, 1)["pages"][0]
+        self.assertEqual(page["wasteTrim"]["paths"], [])
+        self.assertIn("отступом", page["wasteTrim"]["issues"][0])
+
+    def test_automatic_trim_can_be_disabled_per_pass_including_the_last(self):
+        job = {"paths": [rectangle(10, 10, 70, 40), rectangle(130, 10, 180, 40)], "materialWidthMm": 70}
+        baseline = prepare_cut_plan(job, 100, 80, 1)
+        self.assertTrue(all(page["wasteTrim"]["enabled"] and page["wasteTrim"]["paths"]
+                            for page in baseline["pages"]))
+        for number in (1, 2):
+            with self.subTest(number=number):
+                plan = prepare_cut_plan({**job, "skipTrimPasses": [number]}, 100, 80, 1)
+                disabled = plan["pages"][number - 1]
+                self.assertEqual(disabled["wasteTrim"], {**baseline["pages"][number - 1]["wasteTrim"],
+                                                        "enabled": False, "paths": [], "issues": []})
+                self.assertEqual(plan["pages"][2 - number]["wasteTrim"], baseline["pages"][2 - number]["wasteTrim"])
+                self.assertLess(plan["cutDistanceMm"], baseline["cutDistanceMm"])
+                self.assertEqual(plan["feedDistanceMm"], baseline["feedDistanceMm"])
+
+    def test_global_trim_switch_ignores_legacy_skips_and_keeps_ranges(self):
+        job = {"paths": [rectangle(10, 10, 70, 40), rectangle(130, 10, 180, 40)], "materialWidthMm": 70,
+               "skipTrimPasses": [1], "passTrimRanges": [{"pass": 1, "minY": 6, "maxY": 65}]}
+        legacy = prepare_cut_plan(job, 100, 80, 1)
+        off = prepare_cut_plan({**job, "wasteTrimEnabled": False}, 100, 80, 1)
+        on = prepare_cut_plan({**job, "wasteTrimEnabled": True}, 100, 80, 1)
+        self.assertEqual([p["wasteTrim"]["enabled"] for p in legacy["pages"]], [False, True])
+        self.assertFalse(off["wasteTrimEnabled"])
+        self.assertTrue(all(not p["wasteTrim"]["enabled"] and not p["wasteTrim"]["paths"] for p in off["pages"]))
+        self.assertEqual(off["pages"][0]["wasteTrim"]["range"], {"minY": 6, "maxY": 65})
+        self.assertTrue(on["wasteTrimEnabled"])
+        self.assertTrue(all(p["wasteTrim"]["enabled"] and p["wasteTrim"]["paths"] for p in on["pages"]))
+        self.assertEqual(on["pages"][0]["wasteTrim"]["range"], off["pages"][0]["wasteTrim"]["range"])
+
+    def test_manual_trim_range_clips_free_bands_and_keeps_raw_settings(self):
+        job = {"paths": [rectangle(20, 10, 220, 40)], "materialWidthMm": 70, "optimize": False}
+        selected = {"minY": 5.0004, "maxY": 65.0006}
+        manual = {**job, "passTrimRanges": [{"pass": 1, **selected}]}
+        plan = prepare_cut_plan(manual, 100, 80, 1)
+        baseline = prepare_cut_plan(job, 100, 80, 1)
+        first, *later = plan["pages"]
+        trim = first["wasteTrim"]
+        self.assertEqual(trim["range"], selected)
+        self.assertEqual(trim["defaultRange"], {"minY": 0, "maxY": 70})
+        self.assertEqual(trim["limits"], trim["defaultRange"])
+        self.assertEqual([path["points"] for path in trim["paths"]],
+                         [[[99, 5.001], [99, 10]], [[99, 40], [99, 65]]])
+        for after, before in zip(later, baseline["pages"][1:]):
+            self.assertEqual(after["wasteTrim"], before["wasteTrim"])
+            self.assertEqual(after["paths"], before["paths"])
+        self.assertEqual(plan["feedDistanceMm"], baseline["feedDistanceMm"])
+
+        disabled = prepare_cut_plan({**manual, "skipTrimPasses": [1]}, 100, 80, 1)["pages"][0]["wasteTrim"]
+        self.assertEqual(disabled, {**trim, "enabled": False, "paths": []})
+
+    def test_common_trim_range_applies_to_each_replanned_pass_and_protects_long_parts(self):
+        selected = {"minY": 5.0004, "maxY": 65.0006}
+        job = {"paths": [rectangle(20, 10, 80, 40)], "materialWidthMm": 70, "optimize": False,
+               "wasteTrimRange": selected, "passTrimRanges": [{"pass": 1, "minY": 0, "maxY": 99}]}
+        single = prepare_cut_plan(job, 100, 80, 1)
+        self.assertEqual(single["issues"], [])
+        self.assertEqual(single["wasteTrimRange"], selected)
+        self.assertEqual(len(single["pages"]), 1)
+
+        longer = {**job, "paths": [rectangle(20, 10, 220, 40)]}
+        plan = prepare_cut_plan(longer, 100, 80, 1)
+        self.assertEqual(plan["issues"], [])
+        self.assertEqual(plan["wasteTrimRange"], selected)
+        self.assertEqual(len(plan["pages"]), 3)
+        self.assertEqual([page["wasteTrim"]["range"] for page in plan["pages"]], [selected] * 3)
+        self.assertEqual([path["points"] for path in plan["pages"][0]["wasteTrim"]["paths"]],
+                         [[[99, 5.001], [99, 10]], [[99, 40], [99, 65]]])
+        self.assertEqual([path["points"] for path in plan["pages"][-1]["wasteTrim"]["paths"]],
+                         [[[230, 5.001], [230, 65]]])
+
+        off = prepare_cut_plan({**longer, "wasteTrimEnabled": False}, 100, 80, 1)
+        self.assertEqual(off["wasteTrimRange"], selected)
+        self.assertTrue(all(page["wasteTrim"]["range"] == selected and not page["wasteTrim"]["paths"]
+                            for page in off["pages"]))
+
+        outside = {"minY": -1, "maxY": 71}
+        invalid = prepare_cut_plan({**longer, "wasteTrimRange": outside}, 100, 80, 1)
+        self.assertEqual(invalid["wasteTrimRange"], outside)
+        self.assertEqual(len(invalid["issues"]), 3)
+        self.assertEqual([page["wasteTrim"]["requestedRange"] for page in invalid["pages"]], [outside] * 3)
+        self.assertTrue(all(not page["wasteTrim"]["paths"] for page in invalid["pages"]))
+
+    def test_manual_trim_validation_respects_profile_material_rounding_and_enabled_state(self):
+        job = {"paths": [rectangle(10, 10, 60, 40)], "materialWidthMm": 70, "optimize": False}
+        for low, high, extended in ((-1, 71, False), (0, 70.001, False), (-50.001, 70, True),
+                                    (-50, 79.991, True), (10.0001, 10.0002, True)):
+            with self.subTest(low=low, high=high, extended=extended):
+                requested = {"minY": low, "maxY": high}
+                manual = {**job, "passTrimRanges": [{"pass": 1, **requested}]}
+                plan = prepare_cut_plan(manual, 100, 80, 1, extended_waste_trim=extended)
+                error, = plan["issues"]
+                self.assertEqual((error["code"], error["pass"]), ("invalid_pass_trim_range", 1))
+                trim = plan["pages"][0]["wasteTrim"]
+                self.assertIsNone(trim["range"])
+                self.assertEqual(trim["requestedRange"], requested)
+                self.assertEqual(trim["paths"], [])
+                disabled = prepare_cut_plan({**manual, "skipTrimPasses": [1]}, 100, 80, 1,
+                                            extended_waste_trim=extended)
+                self.assertEqual(disabled["issues"], [])
+                self.assertEqual(disabled["pages"][0]["wasteTrim"], {**trim, "enabled": False})
+
+        selected = {"minY": -50, "maxY": 79.99}
+        plan = prepare_cut_plan({**job, "passTrimRanges": [{"pass": 1, **selected}]},
+                                100, 80, 1, extended_waste_trim=True)
+        self.assertEqual(plan["issues"], [])
+        trim = plan["pages"][0]["wasteTrim"]
+        self.assertEqual(trim["limits"], selected)
+        self.assertEqual(trim["defaultRange"], {"minY": 0, "maxY": 70})
+        self.assertEqual(trim["paths"][0]["points"], [[70, -50], [70, 79.99]])
+
+    def test_manual_trim_needs_material_width_but_can_use_a_partial_reachable_span(self):
+        job = {"paths": [rectangle(10, 10, 60, 40)], "optimize": False,
+               "passTrimRanges": [{"pass": 1, "minY": 1, "maxY": 79}]}
+        missing = prepare_cut_plan(job, 100, 80, 1)
+        self.assertEqual(missing["issues"][0]["code"], "invalid_pass_trim_range")
+        self.assertIsNone(missing["pages"][0]["wasteTrim"]["limits"])
+        partial = prepare_cut_plan({**job, "materialWidthMm": 80}, 100, 80, 1)
+        self.assertFalse(partial["issues"])
+        trim = partial["pages"][0]["wasteTrim"]
+        self.assertIsNone(trim["defaultRange"])
+        self.assertEqual(trim["paths"][0]["points"], [[70, 1], [70, 79]])
+
+    def test_interpass_waste_trim_is_omitted_when_allowance_would_put_it_before_the_page(self):
+        job = {"paths": [rectangle(1, 10, 3, 40), rectangle(6, 10, 101, 40)], "materialWidthMm": 70}
+        page, next_page = prepare_cut_plan(job, 100, 80, 1)["pages"]
+        self.assertEqual((page["feedAfterMm"], next_page["startX"]), (6, 6))
+        self.assertEqual(page["wasteTrim"]["paths"], [])
+        self.assertIn("отступа", page["wasteTrim"]["issues"][0])
 
     def test_waste_trim_preserves_tangencies_and_notches(self):
         tangent = {"points": [[10, 10], [99, 25], [10, 40]], "closed": True}
@@ -174,10 +360,14 @@ class CutPlanTests(unittest.TestCase):
         page, = prepare_cut_plan(job, 100, 80, 1)["pages"]
         trim, = page["wasteTrim"]["paths"]
         self.assertEqual((page["endX"], page["feedAfterMm"], trim["points"]), (95, 0, [[98, 0], [98, 70]]))
-        job["materialMarginMm"] = .0001
-        page, = prepare_cut_plan(job, 100, 80, 1)["pages"]
-        self.assertFalse(page["wasteTrim"]["paths"])
-        self.assertTrue(page["wasteTrim"]["issues"])
+        for margin in (0, .0001):
+            with self.subTest(margin=margin):
+                job["materialMarginMm"] = margin
+                page, = prepare_cut_plan(job, 100, 80, 1)["pages"]
+                trim, = page["wasteTrim"]["paths"]
+                effective_x = float(xiao_coordinates(trim["points"][0][0], 0)[0]) - COORDINATE_OFFSET_MM
+                self.assertGreater(effective_x, 95 + margin)
+                self.assertAlmostEqual(effective_x, 95, delta=.003)
 
     def test_waste_trim_requires_declared_width_that_fits_encoded_field(self):
         job = {"paths": [rectangle(10, 5, 50, 30)]}

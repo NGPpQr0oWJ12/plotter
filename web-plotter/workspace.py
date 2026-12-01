@@ -8,6 +8,9 @@ from tempfile import NamedTemporaryFile
 from threading import Lock
 
 from cad import MAX_ABS_COORDINATE_MM, MAX_ENTITIES, MAX_POINTS
+from cut_plan import (validate_pass_trim_ranges, validate_skip_trim_passes, validate_waste_trim_enabled,
+                      validate_waste_trim_range)
+from knife_compensation import validate_sp4_compensation
 
 
 VERSION = 1
@@ -114,6 +117,16 @@ def _workspace(value):
         raise ValueError("Неверные настройки оптимизации рабочей области.")
 
     settings = {"route": optimization["route"], "join": optimization["join"]}
+    if "skipTrimPasses" in optimization:
+        settings["skipTrimPasses"] = validate_skip_trim_passes(optimization["skipTrimPasses"])
+    if "passTrimRanges" in optimization:
+        settings["passTrimRanges"] = validate_pass_trim_ranges(optimization["passTrimRanges"])
+    if "wasteTrimEnabled" in optimization:
+        settings["wasteTrimEnabled"] = validate_waste_trim_enabled(optimization["wasteTrimEnabled"])
+    if "wasteTrimRange" in optimization:
+        settings["wasteTrimRange"] = validate_waste_trim_range(optimization["wasteTrimRange"])
+    if "sp4Compensation" in optimization:
+        settings["sp4Compensation"] = validate_sp4_compensation(optimization["sp4Compensation"])
     if "napReversed" in optimization:
         if type(optimization["napReversed"]) is not bool:
             raise ValueError("Неверное направление ворса рабочей области.")

@@ -245,7 +245,8 @@ function workMetrics(title, icon, values, headingTag = "h3") {
   const list = el("dl");
   for (const [label, value] of values) {
     const metric = el("div", el("dt", label));
-    metric.append(el("dd", value ?? noMetric));
+    const display = value ?? noMetric;
+    metric.append(el("dd", display, display === noMetric ? "workplace-metric-missing" : ""));
     list.append(metric);
   }
   group.append(heading, list);
@@ -509,13 +510,16 @@ export function mountWorkplaces({ request, navigateLayout, addRegisteredParts, f
     const up = button("На уровень выше", () => open(find(current)?.parent ?? null), { icon: "up", iconOnly: true });
     const navigation = el("div", back, "registry-folder-picker-navigation");
     navigation.append(up, addressField);
+    const search = input("search", "", { autoComplete: "off", spellcheck: false });
+    const searchField = field("Поиск по папкам", search);
+    searchField.classList.add("registry-folder-picker-search");
     const list = el("div", "", "registry-folder-picker-list");
     list.setAttribute("role", "group");
     list.setAttribute("aria-label", "Папки");
     const error = el("p", "", "registry-folder-picker-error workplace-dialog-error");
     error.setAttribute("role", "alert");
     const body = el("div", navigation, "drawing-dialog-body workplace-dialog-body");
-    body.append(list, error);
+    body.append(searchField, list, error);
 
     function show(id) {
       current = id;
@@ -524,9 +528,17 @@ export function mountWorkplaces({ request, navigateLayout, addRegisteredParts, f
       back.disabled = history.length === 0;
       up.disabled = current === null;
       error.textContent = "";
-      list.replaceChildren();
-      const children = folders().filter(folder => folder.parent === current)
+      search.value = "";
+      renderFolders();
+    }
+
+    function renderFolders() {
+      const query = normalizeOrderSearch(search.value.trim());
+      const children = folders()
+        .filter(folder => folder.parent === current && normalizeOrderSearch(folder.name).includes(query))
         .sort((a, b) => registryNameOrder.compare(a.name, b.name));
+      if (!children.some(folder => folder.id === selected)) selected = undefined;
+      list.replaceChildren();
       for (const folder of children) {
         const row = button(folder.name, () => {
           selected = folder.id;
@@ -537,7 +549,7 @@ export function mountWorkplaces({ request, navigateLayout, addRegisteredParts, f
         }, { icon: "folder" });
         row.classList.add("registry-folder-picker-folder");
         applyFolderColor(row, folder.color);
-        row.setAttribute("aria-pressed", "false");
+        row.setAttribute("aria-pressed", String(folder.id === selected));
         row.ondblclick = () => { open(folder.id); address.focus(); };
         row.onkeydown = event => {
           if (event.key !== "Enter") return;
@@ -547,7 +559,11 @@ export function mountWorkplaces({ request, navigateLayout, addRegisteredParts, f
         };
         list.append(row);
       }
-      if (!children.length) list.append(el("p", "В этой папке нет вложенных папок.", "registry-folder-picker-empty"));
+      if (!children.length) {
+        const message = query ? "Папки не найдены." : "В этой папке нет вложенных папок.";
+        list.append(el("p", message, "registry-folder-picker-empty"));
+      }
+      list.scrollTop = 0;
     }
 
     function open(id) {
@@ -578,6 +594,10 @@ export function mountWorkplaces({ request, navigateLayout, addRegisteredParts, f
       event.preventDefault();
       const id = readAddress();
       if (id !== undefined) open(id);
+    };
+    search.oninput = renderFolders;
+    search.onkeydown = event => {
+      if (event.key === "Enter" && !event.isComposing) event.preventDefault();
     };
 
     const confirm = el("button", "Выбрать папку", "button primary");
@@ -748,16 +768,24 @@ export function mountWorkplaces({ request, navigateLayout, addRegisteredParts, f
     const quantities = new Map();
     const missingEntries = new Map();
     let dragging = null;
-    const directory = kitMode ? null : folderSelect(null);
+    const directory = cards ? null : folderSelect(null);
     let catalogFolder = folder;
     let lastEntries = entries;
-    const location = kitMode ? registryFolderField("Папка с деталями", "Открыть путь", "Открыть папку с деталями", id => {
-      catalogFolder = id;
-      drawMatches();
-    }) : null;
+    const location = cards ? registryFolderField(
+      fabric ? "Папка поиска" : "Папка с деталями",
+      fabric ? "Обзор" : "Открыть путь",
+      fabric ? "Выбрать папку для поиска деталей и комплектов" : "Открыть папку с деталями",
+      id => {
+        catalogFolder = id;
+        drawMatches();
+      },
+    ) : null;
     if (directory) directory.options[0].textContent = "Все папки";
-    const inFolder = (entry) => kitMode ? entry.parent === catalogFolder
-      : !directory.value || trailOf(find(entry.parent)).some(parent => parent.id === directory.value);
+    const inFolder = (entry) => {
+      if (kitMode) return entry.parent === catalogFolder;
+      const searchRoot = fabric ? catalogFolder : directory.value;
+      return !searchRoot || trailOf(find(entry.parent)).some(parent => parent.id === searchRoot);
+    };
     const activeChoices = () => Array.from(chosen).filter(([id]) => !kitMode || find(id)?.kind === "part");
     function itemText(entry) {
       const text = el("span", el("strong", entry.name), cards ? "registry-node-text" : "");
@@ -956,13 +984,16 @@ export function mountWorkplaces({ request, navigateLayout, addRegisteredParts, f
       directory.onchange = drawMatches;
       browser.append(field("Фильтр по папке", directory));
     }
-    const searchField = field(kitMode ? "Поиск по названию" : "Поиск по реестру", search);
+    const searchField = field(kitMode ? "Поиск по названию" : fabric ? "Поиск в папке" : "Поиск по реестру", search);
+    location?.showFolder(catalogFolder);
     let toolbar = null;
-    if (location) {
-      location.showFolder(catalogFolder);
+    if (kitMode) {
       toolbar = el("div", location.section, "registry-kit-toolbar");
       toolbar.append(searchField);
-    } else browser.append(searchField);
+    } else {
+      if (fabric) browser.append(location.section);
+      browser.append(searchField);
+    }
     browser.append(results);
     section.append(browser);
     if (cards) {
@@ -2215,6 +2246,8 @@ export function mountWorkplaces({ request, navigateLayout, addRegisteredParts, f
               savedMembers = members;
               await refreshRegistry();
               model.redrawEditor?.();
+              const orders = registryWindows.get(ordersShortcut.id)?.appBody;
+              if (orders) await renderOrdersView(orders, false);
             }
             if (openingLayout) await openKitLayout(entry.id);
           } catch (failure) {
@@ -3130,58 +3163,54 @@ export function mountWorkplaces({ request, navigateLayout, addRegisteredParts, f
     const operator = tab === "operator";
     const draft = !order.published;
     const done = order.cuts.filter(cut => cut.status === "done").length;
-    const actions = [button(designerOrderView === "analysis" && !operator ? "К анализу" : "Все наряды",
-      execute(() => openOrder(null)), { icon: "back" })];
-    if (order.cuts.length) actions.push(button("Скачать карту пошива",
+    const back = button(designerOrderView === "analysis" && !operator ? "К анализу" : "Все наряды",
+      execute(() => openOrder(null)), { icon: "back" });
+    const navigation = el("div", back, "workplace-actions workplace-order-navigation");
+    if (order.cuts.length) navigation.append(button("Скачать карту пошива",
       execute(() => downloadSewingPdf({ orderId: order.id, mode: operator ? "operator" : "preview" })), { icon: "download" }));
-    if (!operator) {
-      const canReopen = order.cuts.every(cut => cut.status === "pending");
-      const hasActiveCut = order.cuts.some(cut => cut.status === "active");
-      actions.push(button("Изменить наряд", () => orderDialog(order)), button("Добавить ткань", () => cutDialog(order)));
-      if (order.published && order.cuts.length && canReopen) actions.push(button("Вернуть в черновики", execute(async () => {
-        formDialog("Изменить отправленный наряд?", el("p", "Наряд вернётся в черновики. После правок отправьте его оператору повторно."), "Вернуть в черновики", async () => {
-          await post("/api/orders", { action: "reopen", id: order.id, revision: order.revision });
-          await render();
-        });
-      })));
-      actions.push(button("Удалить наряд", execute(async () => {
-        if (hasActiveCut) throw new Error("В наряде есть раскрой в работе. Завершите его на рабочем месте оператора перед удалением.");
-        formDialog(`Удалить наряд № ${order.number}?`, el("p", "Наряд исчезнет из списков. Лекала останутся в реестре, а история раскроя сохранится."), "Удалить наряд", async () => {
-          await post("/api/orders", { action: "delete", id: order.id, revision: order.revision });
-          selectedOrder = null;
-          await render();
-        });
-      })));
-    }
-    if (!operator && draft && order.cuts.length) actions.push(button("Отправить оператору", execute(async () => {
-      if (!await confirmAction({
-        title: `Отправить наряд № ${order.number} оператору?`,
-        confirmLabel: "Отправить",
-      })) return;
-      await post("/api/orders", { action: "publish", id: order.id, revision: order.revision });
-      await render();
-      focusWorkplaceHeading();
-    }), { primary: true }));
-    const heading = workHeading(`Наряд № ${order.number}`, orderContext(order), actions);
+
+    const edit = operator ? [] : [button("Изменить наряд", () => orderDialog(order))];
+    const heading = workHeading(`Наряд № ${order.number}`, orderContext(order), edit);
     heading.classList.add("workplace-order-header-title");
-    const controls = heading.lastElementChild;
-    controls.classList.add("workplace-order-header-actions");
+    const stateActions = el("div", "", "workplace-actions");
+    if (draft) stateActions.append(el("span", "Черновик", "workplace-chip"));
+    if (!operator && order.cuts.length) {
+      if (draft) stateActions.append(button("Отправить оператору", execute(async () => {
+        if (!await confirmAction({
+          title: `Отправить наряд № ${order.number} оператору?`,
+          confirmLabel: "Отправить",
+        })) return;
+        await post("/api/orders", { action: "publish", id: order.id, revision: order.revision });
+        await render();
+        focusWorkplaceHeading();
+      }), { primary: true }));
+      else if (order.cuts.every(cut => cut.status === "pending")) {
+        stateActions.append(button("Вернуть в черновики", execute(async () => {
+          formDialog("Изменить отправленный наряд?", el("p", "Наряд вернётся в черновики. После правок отправьте его оператору повторно."), "Вернуть в черновики", async () => {
+            await post("/api/orders", { action: "reopen", id: order.id, revision: order.revision });
+            await render();
+          });
+        })));
+      }
+    }
     const overview = el("section", orderDates(order), "workplace-order-overview");
     overview.append(progressRow(done, order.cuts.length));
-    if (draft) overview.append(el("span", "Черновик", "workplace-chip"));
+    if (stateActions.childElementCount) overview.append(stateActions);
     if (order.notes) overview.append(el("p", order.notes, "workplace-order-notes"));
     const finished = done > 0 && done === order.cuts.length;
     const totals = workStats(order.stats, { order: true, finished, draft });
     totals.classList.add("workplace-order-totals");
     const grid = el("div", heading, "workplace-order-header-grid");
-    grid.append(controls, overview, totals);
+    grid.append(overview, totals);
     const header = el("section", grid, "workplace-order-header");
     if (order.productDrawing) {
       header.classList.add("has-drawing");
       grid.append(orderDrawingPreview(order));
     }
-    host.append(header);
-    host.append(el("h2", `Ткани · ${order.cuts.length}`, "workplace-section-title"));
+    const fabrics = el("div", el("h2", `Ткани · ${order.cuts.length}`, "workplace-section-title"),
+      "workplace-actions workplace-order-fabrics-heading");
+    if (!operator) fabrics.append(button("Добавить ткань", () => cutDialog(order)));
+    host.append(navigation, header, fabrics);
     const list = el("div", "", "workplace-cards workplace-cut-list");
     for (const cut of order.cuts) {
       const layout = { id: cut.id, order, name: cut.name };
@@ -3189,8 +3218,8 @@ export function mountWorkplaces({ request, navigateLayout, addRegisteredParts, f
       const header = el("header", el("h3", cut.name), "workplace-fabric-heading");
       const tools = el("div", "", "workplace-actions workplace-card-tools");
       const released = cut.released !== false;
+      const editable = !operator && (draft || (!released && cut.status === "pending"));
       if (!operator || released) {
-        const editable = !operator && (draft || (!released && cut.status === "pending"));
         enableCardOpen(row, `Открыть раскладку ткани «${cut.name}»`, execute(() =>
           showLayout({ ...layout, mode: "preview", previewSource: operator ? "operator" : undefined, editable })));
       }
@@ -3203,6 +3232,25 @@ export function mountWorkplaces({ request, navigateLayout, addRegisteredParts, f
           execute(() => showLayout({ ...layout, mode: "operator" })), { primary: true }));
         tools.append(button("Демо", execute(() => showLayout({ ...layout, mode: "demo" }))));
       } else if (!operator && (draft || cut.status === "pending")) {
+        const needsReopen = !draft && released;
+        const editLayout = button(cut.prepared ? "Изменить раскладку" : "Добавить раскладку", execute(async () => {
+          if (needsReopen) {
+            if (!await confirmAction({
+              title: `Изменить раскладку ткани «${cut.name}»?`,
+              message: "На время правок ткань снимается с очереди оператора. После сохранения отправьте раскладку повторно.",
+              confirmLabel: "Перейти к раскладке",
+            })) return;
+            await post("/api/orders", { action: "reopen-cut", id: cut.id, orderId: order.id, orderRevision: order.revision });
+          }
+          try {
+            await showLayout({ ...layout, mode: "design" });
+          } catch (failure) {
+            if (needsReopen) await renderOrdersView(host, false);
+            throw failure;
+          }
+        }), { icon: "layout" });
+        editLayout.classList.add("workplace-fabric-layout-action");
+        tools.append(editLayout);
         tools.append(button("Изменить ткань и состав", () => cutDialog(order, cut)));
         if (!draft && !released) tools.append(button("Отправить раскладку", execute(async () => {
           await post("/api/orders", { action: "publish-cut", id: cut.id, orderId: order.id, orderRevision: order.revision });
@@ -3225,6 +3273,20 @@ export function mountWorkplaces({ request, navigateLayout, addRegisteredParts, f
     }
     if (!list.children.length) list.append(el("p", "Добавьте ткань и выберите детали для раскладки.", "workplace-empty"));
     host.append(list);
+    if (!operator) {
+      const remove = button("Удалить наряд", execute(async () => {
+        if (order.cuts.some(cut => cut.status === "active")) {
+          throw new Error("В наряде есть раскрой в работе. Завершите его на рабочем месте оператора перед удалением.");
+        }
+        formDialog(`Удалить наряд № ${order.number}?`, el("p", "Наряд исчезнет из списков. Лекала останутся в реестре, а история раскроя сохранится."), "Удалить наряд", async () => {
+          await post("/api/orders", { action: "delete", id: order.id, revision: order.revision });
+          selectedOrder = null;
+          await render();
+        });
+      }));
+      remove.classList.add("registry-delete");
+      host.append(el("footer", remove, "workplace-order-footer"));
+    }
   }
 
   function progressRow(done, total) {

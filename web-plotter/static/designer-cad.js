@@ -459,8 +459,9 @@ function snapPoints(entity, path) {
         ...nodes([arcPoint(entity, 0), arcPoint(entity, 1), entity.center])];
     }
     case "polyline": {
-      if (isUnifiedContour(entity)) return entity.closed ? [] : nodes([entity.points[0], entity.points.at(-1)]);
-      const points = nodes(entity.points);
+      const vertices = isUnifiedContour(entity)
+        ? (entity.closed ? [] : [entity.points[0], entity.points.at(-1)]) : entity.points;
+      const points = nodes(vertices);
       for (let i = 0; i < entity.points.length - Number(!entity.closed); i++) {
         const { start, end, arc } = polylineEdge(entity, i);
         if (distance(start, end) > EPSILON) points.push({ point: arc ? arcPoint(arc, .5) : mix(start, end, .5), type: "Середина" });
@@ -755,7 +756,7 @@ const TOOL_PARAMETERS = {
   notch: ["Надсечка", "Глубина, мм", "Выбрать кромку", "5"],
   "notch-series": ["Серия надсечек", "Глубина, мм", "Выбрать кромку", "5"],
   "notch-edit": ["Изменить надсечку", "Глубина, мм", "Изменить глубину"],
-  "notch-depth-all": ["Глубина всех надсечек", "Глубина, мм", "Применить ко всем"],
+  "notch-depth-all": ["Глубина выделенных надсечек", "Глубина, мм", "Применить"],
   fillet: ["Сопряжение", "Радиус, мм", "Скруглить"],
   scale: ["Масштабирование", "", "Применить"],
   "insert-points": ["Добавить несколько точек", "Число точек на выбранном участке", "Добавить точки"],
@@ -861,6 +862,7 @@ const markup = `
   <div class="cad-work">
     <div class="cad-tools" role="group" aria-label="Инструменты чертежа">
       <div class="cad-tool-group" role="group" aria-label="Построение">
+        <span class="cad-tool-caption" aria-hidden="true">Построение</span>
         ${iconButton("select", "Выбор", "tool")}
         ${toolButtons(CREATE)}
       </div>
@@ -869,6 +871,7 @@ const markup = `
         ${toolButtons(FIGURES)}
       </div>
       <div class="cad-tool-group" role="group" aria-label="Правка">
+        <span class="cad-tool-caption" aria-hidden="true">Правка</span>
         ${toolButtons(Object.fromEntries(Object.entries(EDIT).filter(([key]) => !key.startsWith("notch"))))}
         ${iconButton("offset", "Припуск", "tool")}
         ${iconButton("fillet", "Сопряжение", "action", "Скруглить угол заданным радиусом")}
@@ -883,9 +886,10 @@ const markup = `
         <span class="cad-tool-caption">Надсечки</span>
         ${toolButtons(Object.fromEntries(Object.entries(EDIT).filter(([key]) => key.startsWith("notch"))))}
         ${iconButton("notch-convert", "Преобразовать линии в надсечки", "action", "Преобразовать выделенные прямые отрезки в надсечки")}
-        ${iconButton("notch-depth-all", "Глубина всех надсечек", "action", "Задать глубину всем надсечкам чертежа")}
+        ${iconButton("notch-depth-all", "Изменить глубину надсечек", "action", "Задать глубину выделенным надсечкам")}
       </div>
       <div class="cad-tool-group" role="group" aria-label="История и вид">
+        <span class="cad-tool-caption" aria-hidden="true">История и вид</span>
         ${iconButton("undo", "Отменить", "action", "Отменить (Ctrl+Z)")}
         ${iconButton("redo", "Повторить", "action", "Повторить (Ctrl+Y или Ctrl+Shift+Z)")}
         ${iconButton("fit", "Вписать", "action", "Показать чертёж целиком")}
@@ -915,18 +919,20 @@ const markup = `
           <span data-view="group-label"></span>
           <button type="button" class="button" data-action="exit-group">Выйти из группы</button>
         </div>
-        <div class="cad-canvas-panel">
-          <div class="cad-canvas-filters" role="group" aria-label="Отображение чертежа">
-            ${Object.entries(CANVAS_LAYERS).map(([key, label]) =>
-              `<button type="button" data-canvas-filter="${key}" aria-pressed="true">${label}</button>`).join("")}
+        <div class="cad-canvas-controls">
+          <div class="cad-canvas-panel">
+            <div class="cad-canvas-filters" role="group" aria-label="Отображение чертежа">
+              ${Object.entries(CANVAS_LAYERS).map(([key, label]) =>
+                `<button type="button" data-canvas-filter="${key}" aria-pressed="true">${label}</button>`).join("")}
+            </div>
+            <div class="cad-grid-status" data-view="scale"></div>
           </div>
-          <div class="cad-grid-status" data-view="scale"></div>
+          <details class="cad-warnings" data-view="warnings" hidden>
+            <summary></summary><ul></ul>
+          </details>
         </div>
       </div>
-      <output class="cad-distance" data-view="distance-entry" hidden><span data-view="distance-value"></span><kbd data-view="distance-key">Enter</kbd></output>
-      <details class="cad-warnings" data-view="warnings" hidden>
-        <summary></summary><ul></ul>
-      </details>
+      <output class="cad-distance" data-view="distance-entry" hidden><span data-view="distance-value"></span><kbd data-view="distance-key">Enter</kbd><span class="cad-distance-hint" data-view="distance-hint" hidden></span></output>
       <div class="cad-message" data-view="message" role="status" hidden></div>
       <aside class="cad-message cad-repair-diagnostics" data-view="repair-diagnostics" aria-label="Проверка контура" hidden>
         <div role="status">
@@ -944,14 +950,6 @@ const markup = `
       <div class="cad-preview-actions" data-view="notch-preview" hidden>
         <button class="button primary" type="button" data-action="apply-notches">Добавить надсечки</button>
         <button class="button" type="button" data-action="cancel-notches">Отмена</button>
-      </div>
-      <div class="cad-preview-actions" data-view="offset-preview" hidden>
-        <label>Смещение, мм<input data-field="offset-distance" inputmode="decimal" maxlength="16"></label>
-        <button class="button" type="button" data-action="offset-side" title="Сменить сторону смещения"></button>
-        <span>Тип линии · Рез</span>
-        <p data-view="preview-warning" role="status" hidden></p>
-        <button class="button primary" type="button" data-action="apply">Применить</button>
-        <button class="button" type="button" data-action="cancel-preview">Отмена</button>
       </div>
       <div class="cad-annotation-editor" data-view="annotation-editor" role="group" hidden>
         <h2 data-view="annotation-title"></h2>
@@ -1122,23 +1120,42 @@ function atProgress(path, fraction) {
 }
 
 function followGrip(notch, previousEntity, nextEntity, previousPath, nextPath) {
-  if (notch.type !== "line") return notch;
+  const points = notch.type === "line" ? [notch.start, notch.end]
+    : notch.type === "polyline" && notch.points.length === 2 && !notch.closed && !notch.bulges?.[0] ? notch.points : null;
+  if (!points) return notch;
+  const transformNotch = transform => {
+    const [start, end] = points.map(transform);
+    return notch.type === "line" ? { ...notch, start, end } : { ...notch, points: [start, end] };
+  };
   if (previousEntity.center && nextEntity.center !== previousEntity.center && nextEntity.radius === previousEntity.radius
       && nextEntity.startAngle === previousEntity.startAngle && nextEntity.sweep === previousEntity.sweep) {
     const translation = sub(nextEntity.center, previousEntity.center);
-    return { ...notch, start: add(notch.start, translation), end: add(notch.end, translation) };
+    return transformNotch(point => add(point, translation));
+  }
+  const [start, end] = points;
+  const middle = mix(start, end, .5);
+  let crossing = null;
+  for (let i = 1; i < previousPath.length; i++) {
+    const point = intersection(start, end, previousPath[i - 1], previousPath[i]);
+    if (point && (!crossing || distance(point, middle) < distance(crossing, middle))) crossing = point;
+  }
+  let anchor = crossing;
+  if (!anchor) {
+    const startContact = nearestSegment(start, previousPath);
+    const endContact = nearestSegment(end, previousPath);
+    anchor = (endContact?.miss ?? Infinity) < (startContact?.miss ?? Infinity) ? end : start;
   }
   if (previousEntity.type === "circle") {
-    const direction = angle(sub(notch.start, previousEntity.center));
-    const start = add(nextEntity.center, radial(direction, nextEntity.radius));
-    return { ...notch, start, end: add(start, sub(notch.end, notch.start)) };
+    const direction = angle(sub(anchor, previousEntity.center));
+    const moved = add(nextEntity.center, radial(direction, nextEntity.radius));
+    return transformNotch(point => add(moved, sub(point, anchor)));
   }
-  const previous = nearestSegment(notch.start, previousPath);
+  const previous = nearestSegment(anchor, previousPath);
   const next = previous?.total && atProgress(nextPath, previous.progress / previous.total);
   if (!next) return notch;
   const turn = angle(next.direction) - angle(previous.direction);
-  const turned = angleTransform(notch.start, turn)(notch.end);
-  return { ...notch, start: next.point, end: add(next.point, sub(turned, notch.start)) };
+  const rotate = angleTransform(anchor, turn);
+  return transformNotch(point => add(next.point, sub(rotate(point), anchor)));
 }
 
 export function mountCadEditor(container, { document: draft, onBack, onSaveDocument, onSavePart, request,
@@ -1531,9 +1548,13 @@ export function mountCadEditor(container, { document: draft, onBack, onSaveDocum
     return current.entities.filter(entity => selected.has(entity.id));
   }
 
+  function isCutNotch(entity) {
+    return Boolean(entity?.notch && !entity.reference);
+  }
+
   function canvasShows(entity) {
     if (!entity) return false;
-    return canvasLayers.has(entity.notch ? "notches" : entity.reference || entity.type === "point" ? "guides" : "cut");
+    return canvasLayers.has(entity.reference || entity.type === "point" ? "guides" : entity.notch ? "notches" : "cut");
   }
 
   function showMeasurements() {
@@ -2045,7 +2066,7 @@ export function mountCadEditor(container, { document: draft, onBack, onSaveDocum
     }
     actions["notch-convert"].disabled = tool !== "select" || running || active || !selectedNotchLines(outlines).length;
     actions.fillet.disabled = tool !== "select" || running || active || !filletSelection(outlines);
-    actions["notch-depth-all"].disabled = running || active || !current.entities.some(entity => entity.notch);
+    actions["notch-depth-all"].disabled = tool !== "select" || running || active || !items.some(isCutNotch);
     const canUngroup = tool === "select" && units.groups.size > 0;
     actions.join.hidden = canUngroup && !canGroup;
     actions.ungroup.hidden = !canUngroup;
@@ -2070,7 +2091,6 @@ export function mountCadEditor(container, { document: draft, onBack, onSaveDocum
     views.finish.hidden = !finishable || pending.length < 2;
     actions.finish.disabled = pending.length < 2;
     actions.close.disabled = pending.length < 3;
-    renderOffsetControls();
     views["mirror-controls"].hidden = tool !== "mirror";
     if (tool === "mirror") for (const mode of Object.keys(MIRROR_MODES)) {
       const button = actions[`mirror-${mode}`];
@@ -2095,7 +2115,7 @@ export function mountCadEditor(container, { document: draft, onBack, onSaveDocum
     } else if (count + edgeCount === 1) {
       const [entity] = selection;
       const polyline = entity.type === "polyline" && !edgeCount;
-      const entityLabel = entity.notch ? "Надсечка" : ENTITY_NAMES[entity.type] || entity.type;
+      const entityLabel = isCutNotch(entity) ? "Надсечка" : ENTITY_NAMES[entity.type] || entity.type;
       views.selection.textContent = onlyGroup ? "" : [edgeCount ? "Ребро полилинии" : entityLabel, entity.layer,
         !edgeCount && isClosedContour(entity) ? "Замкнутый контур" : "",
         polyline ? entity.joined ? "Единая траектория" : `Сегменты: ${entity.points.length - Number(!entity.closed)}` : "",
@@ -2584,7 +2604,7 @@ export function mountCadEditor(container, { document: draft, onBack, onSaveDocum
   }
 
   function isSavedContour(entity) {
-    return savedPartEntityIds.has(entity.id) && !entity.importDamaged && !entity.notch;
+    return savedPartEntityIds.has(entity.id) && !entity.importDamaged && !entity.reference && !entity.notch;
   }
 
   function drawEntity(entity, highlighted = false, preview = false, focus = false, pair = false) {
@@ -2595,11 +2615,12 @@ export function mountCadEditor(container, { document: draft, onBack, onSaveDocum
     const margin = entity.type === "spline" ? SPLINE_TOLERANCE_MM : 0;
     if (bounds[2] + margin < minX || bounds[0] - margin > maxX || bounds[3] + margin < minY || bounds[1] - margin > maxY) return;
     const saved = isSavedContour(entity);
-    const baseColor = entity.importDamaged ? "#b00020" : entity.notch ? CAD_NOTCH_COLOR : saved ? CAD_SAVED_PART_COLOR
+    const notch = isCutNotch(entity);
+    const baseColor = entity.importDamaged ? "#b00020" : notch ? CAD_NOTCH_COLOR : saved ? CAD_SAVED_PART_COLOR
       : entity.reference ? CAD_REFERENCE_COLOR : "#171717";
-    const overlay = highlighted && (entity.importDamaged || entity.notch || saved);
+    const overlay = highlighted && (entity.importDamaged || notch || saved);
     context.strokeStyle = pair ? CAD_PAIR_COLOR : highlighted ? CAD_SELECTED_COLOR : baseColor;
-    context.lineWidth = focus || overlay ? 5 : highlighted ? 3 : preview || entity.notch || entity.importDamaged ? 2.25 : 1.5;
+    context.lineWidth = focus || overlay ? 5 : highlighted ? 3 : preview || notch || entity.importDamaged ? 2.25 : 1.5;
     context.setLineDash(entity.reference ? CAD_REFERENCE_DASH : []);
     context.beginPath();
     if (entity.type === "point") {
@@ -2646,7 +2667,8 @@ export function mountCadEditor(container, { document: draft, onBack, onSaveDocum
       const [x1, y1, x2, y2] = geometryBounds(corners.map(pointTransform));
       if (x2 < minX || x1 > maxX || y2 < minY || y1 > maxY) continue;
       context.strokeStyle = CAD_TRANSFORM_COLOR;
-      context.lineWidth = entity.notch ? 4 : 2.5;
+      const notch = isCutNotch(entity);
+      context.lineWidth = notch ? 4 : 2.5;
       if (entity.type === "point") {
         const [x, y] = screen(pointTransform(entity.point));
         context.setLineDash([]);
@@ -2668,7 +2690,7 @@ export function mountCadEditor(container, { document: draft, onBack, onSaveDocum
           context.restore();
         } else tracePrecisePath(entity, path, project, stretch);
         context.stroke();
-        if (entity.notch) {
+        if (notch) {
           context.strokeStyle = CAD_NOTCH_COLOR;
           context.lineWidth = 1.75;
           context.stroke();
@@ -3009,8 +3031,8 @@ export function mountCadEditor(container, { document: draft, onBack, onSaveDocum
       }
       else if (guideOrigin && !visibleGuide) drawSnapMarker(guideOrigin, "Опорная точка");
     }
-    if (gesture?.type === "marquee") {
-      const [startX, startY] = gesture.start;
+    if (gesture?.type === "marquee" && gesture.phase !== "first-click") {
+      const [startX, startY] = screen(gesture.start);
       const [endX, endY] = gesture.end;
       const crossing = endX < startX;
       context.fillStyle = crossing ? "#0000001c" : "#0000000e";
@@ -4129,7 +4151,7 @@ export function mountCadEditor(container, { document: draft, onBack, onSaveDocum
         candidate = nearestSegment(point, viewportPath(entity, cached));
       }
       if (candidate?.miss <= tolerance) onMatch?.(entity, candidate.miss);
-      if (candidate && candidate.miss <= miss && !(preferNotch && found?.entity.notch && !entity.notch && candidate.miss === miss)) {
+      if (candidate && candidate.miss <= miss && !(preferNotch && isCutNotch(found?.entity) && !isCutNotch(entity) && candidate.miss === miss)) {
         miss = candidate.miss;
         found = { entity, point: candidate.point, edge: candidate.index, direction: candidate.direction };
       }
@@ -4155,7 +4177,7 @@ export function mountCadEditor(container, { document: draft, onBack, onSaveDocum
     return hit(point, inActiveGroup);
   }
 
-  const editableNotch = entity => entity.notch && ["line", "polyline"].includes(entity.type) && !entity.closed;
+  const editableNotch = entity => isCutNotch(entity) && ["line", "polyline"].includes(entity.type) && !entity.closed;
   const cuttingEdge = entity => !entity.notch && entity.type !== "point";
 
   function axisGuide(origin, axis) {
@@ -4524,14 +4546,23 @@ export function mountCadEditor(container, { document: draft, onBack, onSaveDocum
   }
 
   function drawDirectDistance() {
+    const offset = offsetPreview;
     const entry = directDistance();
     const output = views["distance-entry"];
     const rectangle = tool === "rectangle";
-    const hidden = !entry || !(rectangle ? directionPoint || rectangleEditing : distanceInput);
+    const hidden = !offset && (!entry || !(rectangle ? directionPoint || rectangleEditing : distanceInput));
     if (output.hidden !== hidden) output.hidden = hidden;
     if (output.hidden) return;
     let value;
-    if (rectangle) {
+    let hint = "";
+    if (offset) {
+      const size = distanceInput || (offset.pointerDistance ? format(offset.pointerDistance) : "…");
+      value = `Припуск ${size} мм${offset.side ? " · " + offsetSide(offset) : ""}`;
+      const warnings = offset.result?.distance === offset.target
+        ? offset.result.warnings.map(warning => warning?.message || String(warning)).join(" ") : "";
+      hint = offset.findingAnchor ? "Проверяем стыки контура…" : offset.applying ? "Строим припуск…"
+        : offset.error || warnings;
+    } else if (rectangle) {
       const live = sub(directionPoint || entry.anchor, entry.anchor).map(Math.abs);
       value = RECTANGLE_SIDES.map((name, index) => {
         const value = rectangleSizes[index] || (rectangleEditing && rectangleAxis === index ? "…" : format(live[index]));
@@ -4541,12 +4572,18 @@ export function mountCadEditor(container, { document: draft, onBack, onSaveDocum
       value = `${entry.label} ${distanceInput} мм`;
     }
     if (views["distance-value"].textContent !== value) views["distance-value"].textContent = value;
-    const keys = rectangle ? "Tab · Enter" : "Enter";
+    const feedback = views["distance-hint"];
+    if (feedback.textContent !== hint) feedback.textContent = hint;
+    feedback.hidden = !hint;
+    const keys = offset ? "Enter · Esc" : rectangle ? "Tab · Enter" : "Enter";
     if (views["distance-key"].textContent !== keys) views["distance-key"].textContent = keys;
-    const [x, y] = lastPointer?.at || screen(entry.anchor);
+    const [x, y] = lastPointer?.at || screen(offset?.anchor || entry.anchor);
     output.style.setProperty("--pointer-x", `${x}px`);
     output.style.setProperty("--pointer-y", `${y}px`);
     output.toggleAttribute("data-flip-x", x > width / 2);
+    output.toggleAttribute("data-offset", Boolean(offset));
+    output.toggleAttribute("data-offset-error", Boolean(offset?.error));
+    output.toggleAttribute("data-flip-y", Boolean(offset && y > height - 96));
   }
 
   function handleDirectDistance(event, key) {
@@ -5210,8 +5247,8 @@ export function mountCadEditor(container, { document: draft, onBack, onSaveDocum
         log([message, ...warnings].join(" "));
       } else if (operation === "notch-depth-all") {
         if (changed) commit(entities);
-        const message = changed ? "Глубина всех надсечек изменена." : "У всех надсечек уже задана эта глубина.";
-        log([message, ...warnings].join(" "));
+        const message = changed ? "Глубина выделенных надсечек изменена." : "У выделенных надсечек уже задана эта глубина.";
+        log(!changed && warnings.length ? warnings.join(" ") : [message, ...warnings].join(" "));
       } else if (operation === "trim-quick") {
         if (changed) commit(entities, { warnings: [...current.warnings, ...warnings], ids: [] });
         else if (warnings.length) log(warnings[0]?.message || String(warnings[0]));
@@ -5270,19 +5307,26 @@ export function mountCadEditor(container, { document: draft, onBack, onSaveDocum
     const contours = selectedOutlines().filter(editableInGroup);
     const originals = new Set(contours.length ? contours.map(item => item.id) : [entity.id]);
     const family = familyIds(originals);
-    const source = current.entities.filter(item => family.has(item.id));
+    const scope = item => JSON.stringify([groupPath(item), Boolean(item.reference)]);
+    const selectedScopes = new Set([...originals].map(id => scope(byId.get(id))));
+    // Only loose marks need neighboring contours to establish ownership.
+    const witnessScopes = new Set(current.entities.filter(item => item.notch && !item.parentId
+      && selectedScopes.has(scope(item))).map(scope));
+    const source = current.entities.filter(item => family.has(item.id)
+      || !item.parentId && item.type !== "point" && witnessScopes.has(scope(item)));
     const closed = isClosedContour(entity);
     const winding = closed ? path.reduce((sum, item, index) =>
       sum + cross(sub(item, anchor), sub(path[(index + 1) % path.length], anchor)), 0) : 0;
     const normalSign = closed && winding >= 0 ? -1 : 1;
     const state = {
-      originals, family, source, anchor, left: [-direction[1] / length, direction[0] / length],
+      originals, source, sourceIds: new Set(source.map(item => item.id)),
+      anchor, left: [-direction[1] / length, direction[0] / length],
       options: originals.size === 1 ? { id: entity.id } : { ids: [...originals] },
-      normalSign, closed, side: 1, pointerDistance: 0, target: 0, result: null, requested: null,
+      normalSign, closed, side: 0, pointerDistance: 0, target: 0, result: null, requested: null,
       timer: null, controller: new AbortController(), error: "", applying: false, findingAnchor: originals.size > 1,
     };
     offsetPreview = state;
-    fields["offset-distance"].value = "";
+    distanceInput = "";
     cursor = point;
     hover = null;
     log();
@@ -5326,24 +5370,6 @@ export function mountCadEditor(container, { document: draft, onBack, onSaveDocum
     return state.closed ? state.side > 0 ? "Наружу" : "Внутрь" : state.side > 0 ? "Слева" : "Справа";
   }
 
-  function renderOffsetControls() {
-    const state = offsetPreview;
-    views["offset-preview"].hidden = !state;
-    if (!state) return;
-    const input = fields["offset-distance"];
-    input.disabled = state.findingAnchor || state.applying;
-    input.placeholder = state.pointerDistance ? format(state.pointerDistance) : "0";
-    actions["offset-side"].textContent = offsetSide(state);
-    actions["offset-side"].disabled = input.disabled;
-    actions.apply.disabled = input.disabled || !state.target;
-    const warnings = state.result?.distance === state.target && state.result.warnings
-      .map(warning => warning?.message || String(warning)).join(" ");
-    const message = state.findingAnchor ? "Проверяем стыки контура…" : state.applying ? "Строим припуск…"
-      : state.error || warnings || "";
-    if (views["preview-warning"].textContent !== message) views["preview-warning"].textContent = message;
-    views["preview-warning"].hidden = !message;
-  }
-
   function drawOffsetGuide() {
     const state = offsetPreview;
     const anchor = state?.anchor || cursor;
@@ -5357,19 +5383,18 @@ export function mountCadEditor(container, { document: draft, onBack, onSaveDocum
     if (!state?.target) return;
     const end = add(anchor, mul(state.left, state.target * state.normalSign));
     drawTransformGuide(anchor, end);
-    drawTransformLabel(end, `${offsetSide(state)} · ${formatLength(Math.abs(state.target))}`);
   }
 
   function setOffsetTarget(apply = false) {
     const state = offsetPreview;
-    const input = fields["offset-distance"];
-    if (!state || state.findingAnchor || state.applying) return;
-    const distance = input.value.trim() ? validSize(input.value.trim()) : state.pointerDistance;
+    if (!state || state.applying) return;
+    if (state.findingAnchor) { draw(); return; }
+    const distance = distanceInput ? validSize(distanceInput) : state.pointerDistance;
     const target = distance > CAD_POINT_EPSILON && distance <= MAX_COORDINATE ? state.side * distance : 0;
     if (target !== state.target) state.error = "";
     state.target = target;
     if (apply && !target) {
-      state.error = "Укажите ненулевое смещение в миллиметрах.";
+      state.error = state.side ? "Введите положительный размер припуска в миллиметрах." : "Укажите сторону припуска курсором.";
     } else if (target) {
       state.applying = apply;
       if (apply && state.result?.distance === target) {
@@ -5381,7 +5406,6 @@ export function mountCadEditor(container, { document: draft, onBack, onSaveDocum
         state.timer = setTimeout(() => void calculateOffset(state), apply ? 0 : 45);
       }
     }
-    renderOffsetControls();
     draw();
   }
 
@@ -5407,8 +5431,8 @@ export function mountCadEditor(container, { document: draft, onBack, onSaveDocum
       if (offsetPreview !== state) return;
       const updated = new Map(entities.map(entity => [entity.id, entity]));
       state.result = { distance, ids: new Set(selectedIds), warnings,
-        entities: [...current.entities.map(entity => updated.get(entity.id) || entity),
-          ...entities.filter(entity => !state.family.has(entity.id))] };
+        entities: [...current.entities.flatMap(entity => !state.sourceIds.has(entity.id) ? [entity]
+          : updated.has(entity.id) ? [updated.get(entity.id)] : []), ...entities.filter(entity => !state.sourceIds.has(entity.id))] };
       if (state.applying && state.target === distance) {
         commitOffset(state.result);
         return;
@@ -5424,7 +5448,6 @@ export function mountCadEditor(container, { document: draft, onBack, onSaveDocum
       if (offsetPreview === state) {
         state.requested = null;
         if (state.target && state.target !== distance) void calculateOffset(state);
-        renderOffsetControls();
         draw();
       }
     }
@@ -5432,7 +5455,7 @@ export function mountCadEditor(container, { document: draft, onBack, onSaveDocum
 
   function previewEntities() {
     const { result, target } = offsetPreview;
-    return !offsetPreview.error && Math.sign(result?.distance ?? 0) === Math.sign(target) && result
+    return !offsetPreview.error && result?.distance === target
       ? result.entities : current.entities;
   }
 
@@ -5499,6 +5522,20 @@ export function mountCadEditor(container, { document: draft, onBack, onSaveDocum
 
   function onPointerDown(event) {
     if (!event.isPrimary && event.pointerType !== "mouse") return;
+    if (gesture?.type === "marquee" && gesture.phase === "awaiting-corner" && event.pointerId === gesture.pointerId) {
+      if (event.button !== 0 && event.button !== 1) return;
+      flushPointerMove();
+      canvas.focus({ preventScroll: true });
+      canvas.setPointerCapture(event.pointerId);
+      if (event.button === 1) {
+        event.preventDefault();
+        gesture.panAt = screenEvent(event);
+        canvas.dataset.gesture = "pan";
+      } else {
+        gesture.phase = "second-click";
+      }
+      return;
+    }
     if (gesture || ![0, 1, 2].includes(event.button)) return;
     const pan = event.button === 1 || pairing && spacePressed;
     if (annotationDraft && !pan) {
@@ -5577,7 +5614,9 @@ export function mountCadEditor(container, { document: draft, onBack, onSaveDocum
         } else if (!event.shiftKey && !event.altKey && grip) {
           gesture = { type: "grip", id: selection.id, index: grip[0], start, pointerId: event.pointerId };
         } else {
-          gesture = { type: "marquee", start, end: start, shift: event.shiftKey, pointerId: event.pointerId };
+          const phase = tool === "select" && event.pointerType === "mouse" ? "first-click" : null;
+          gesture = { type: "marquee", phase, start: point, end: start, pressAt: phase ? start : null,
+            shift: event.shiftKey, pointerId: event.pointerId };
         }
       }
     }
@@ -5595,6 +5634,18 @@ export function mountCadEditor(container, { document: draft, onBack, onSaveDocum
 
   function onPointerMove(event) {
     if (gesture && gesture.pointerId !== event.pointerId) return;
+    if (gesture?.type === "marquee" && event.pointerType === "mouse") {
+      // A chord emits a move when one button changes while another stays pressed.
+      if (!(event.buttons & 1) && (!gesture.phase || gesture.phase === "first-click" || gesture.phase === "first-drag")) {
+        completeGesture(event);
+        return;
+      }
+      if (!gesture.phase && Boolean(event.buttons & 4) !== Boolean(gesture.panAt)) {
+        flushPointerMove();
+        movePointer(event);
+        return;
+      }
+    }
     if (gesture?.type === "erase") {
       movePointer(event);
       return;
@@ -5640,6 +5691,17 @@ export function mountCadEditor(container, { document: draft, onBack, onSaveDocum
       const [x, y] = sub(at, gesture.start);
       center = add(gesture.center, [-x / scale, y / scale]);
     } else if (gesture?.type === "marquee") {
+      if (gesture.phase === "first-click" && (event.buttons & 1) && distance(gesture.pressAt, at) > 3) {
+        gesture.phase = "first-drag";
+      }
+      const panning = event.pointerType === "mouse" && Boolean(event.buttons & 4)
+        && (!gesture.phase || gesture.phase === "awaiting-corner");
+      if (panning && gesture.panAt) {
+        const [x, y] = sub(at, gesture.panAt);
+        center = add(center, [-x / scale, y / scale]);
+      }
+      if (panning !== Boolean(gesture.panAt)) canvas.dataset.gesture = panning ? "pan" : "marquee";
+      gesture.panAt = panning ? at : null;
       gesture.end = at;
     } else if (gesture?.type === "erase") {
       addErasePoint(gesture.points, point);
@@ -5970,11 +6032,36 @@ export function mountCadEditor(container, { document: draft, onBack, onSaveDocum
 
   function completeGesture(event, cancelled = false) {
     if (!gesture || gesture.pointerId !== event.pointerId) return;
+    const completed = gesture;
+    if (!cancelled && completed.phase === "second-click" && event.button !== 0) {
+      completed.phase = "awaiting-corner";
+    }
+    if (completed.phase === "awaiting-corner") {
+      // Releasing capture after the initial drag or middle-button pan keeps the frame.
+      if (event.type === "lostpointercapture" && !completed.panAt) return;
+      if (!cancelled) {
+        flushPointerMove();
+        movePointer(event);
+        return;
+      }
+    }
     if (cancelled) clearPointerMove();
     else flushPointerMove();
-    const completed = gesture;
     const end = screenEvent(event);
-    const dragged = distance(completed.start, end) > 3;
+    const start = completed.type === "marquee" ? screen(completed.start) : completed.start;
+    const dragged = distance(completed.pressAt ?? start, end) > 3;
+    if (!cancelled && (completed.phase === "first-click" || completed.phase === "first-drag")) {
+      if (event.button !== 0) {
+        cancelGesture();
+        draw();
+        return;
+      }
+      if (dragged || completed.phase === "first-drag") {
+        completed.phase = "awaiting-corner";
+        movePointer(event);
+        return;
+      }
+    }
     if (!cancelled && completed.type === "grip" && dragged) updateGrip(world(end), event.altKey, event.shiftKey);
     if (!cancelled && completed.type === "scale" && dragged) updateScaleGesture(world(end), event.shiftKey, event.altKey);
     cancelGesture();
@@ -6027,25 +6114,26 @@ export function mountCadEditor(container, { document: draft, onBack, onSaveDocum
       return;
     }
     if (!cancelled && completed.type === "marquee") {
-      selectedAnnotation = !dragged && tool === "select" ? annotationAt(end) : null;
+      const pointPick = !dragged && completed.phase !== "second-click";
+      selectedAnnotation = pointPick && tool === "select" ? annotationAt(end) : null;
       if (selectedAnnotation) {
         selectAnnotation(selectedAnnotation);
         return;
       }
-      selectedMeasurement = !dragged && tool === "select" ? measurementAt(end) : null;
+      selectedMeasurement = pointPick && tool === "select" ? measurementAt(end) : null;
       if (selectedMeasurement) {
         selected.clear();
         selectedEdges.clear();
         update({ selectionFromCanvas: true });
         return;
       }
-      if (dragged) {
+      if (!pointPick) {
         if (!completed.shift) {
           selected.clear();
           selectedEdges.clear();
         }
-        const box = geometryBounds([world(completed.start), world(end)]);
-        const crossing = end[0] < completed.start[0];
+        const box = geometryBounds([completed.start, world(end)]);
+        const crossing = end[0] < start[0];
         const sides = crossing ? marqueeSides(box) : null;
         const groups = new Map();
         const include = id => { selectedEdges.delete(id); selected.add(id); };
@@ -6515,13 +6603,6 @@ export function mountCadEditor(container, { document: draft, onBack, onSaveDocum
     finish: () => build(pending),
     close: () => build(pending, true),
     reference: setReference,
-    apply: () => setOffsetTarget(true),
-    "offset-side": () => {
-      if (!offsetPreview) return;
-      offsetPreview.side *= -1;
-      setOffsetTarget();
-    },
-    "cancel-preview": () => choose("select"),
   };
 
   for (const [key, button] of Object.entries(actions)) {
@@ -6653,14 +6734,6 @@ export function mountCadEditor(container, { document: draft, onBack, onSaveDocum
       else log(summary);
     });
   }, listener);
-  const offsetInput = fields["offset-distance"];
-  offsetInput.addEventListener("input", () => setOffsetTarget(), listener);
-  offsetInput.addEventListener("keydown", event => {
-    if (event.key === "Enter" && !event.isComposing) {
-      event.preventDefault();
-      setOffsetTarget(true);
-    }
-  }, listener);
   for (const field of [fields.option, fields.proportional]) {
     field.addEventListener("input", () => { if (tool === "scale" && parameterDialog.open) draw(); }, listener);
   }
@@ -6688,8 +6761,13 @@ export function mountCadEditor(container, { document: draft, onBack, onSaveDocum
         parameterError("Введите положительную глубину надсечки.");
         return;
       }
+      const ids = selectedEntities().filter(isCutNotch).map(entity => entity.id);
+      if (!ids.length) {
+        parameterError("Выделите одну или несколько надсечек.");
+        return;
+      }
       closeParameters();
-      void editOnServer("notch-depth-all", { depth: value });
+      void editOnServer("notch-depth-all", { depth: value, ids });
       return;
     }
     if (insertPointsTarget) {
@@ -6793,9 +6871,12 @@ export function mountCadEditor(container, { document: draft, onBack, onSaveDocum
     event.stopPropagation();
     items[next].focus();
   }, listener);
+  canvas.addEventListener("mousedown", event => {
+    if (event.button === 1 && gesture?.type === "marquee") event.preventDefault();
+  }, listener);
   canvas.addEventListener("wheel", event => {
     event.preventDefault();
-    if (gesture) return;
+    if (gesture && gesture.type !== "marquee") return;
     stopSavedPartFocus();
     closeContextMenu();
     flushPointerMove();
@@ -6807,7 +6888,11 @@ export function mountCadEditor(container, { document: draft, onBack, onSaveDocum
       scale = next;
       center = [anchor[0] - (at[0] - width / 2) / scale, anchor[1] + (at[1] - height / 2) / scale];
     }
-    movePointer(event);
+    if (gesture?.type === "marquee") {
+      if (gesture.panAt) gesture.panAt = at;
+      gesture.end = at;
+      draw();
+    } else movePointer(event);
   }, { ...listener, passive: false });
   function redrawOrthogonal(shift, alt) {
     flushPointerMove();
@@ -6880,11 +6965,15 @@ export function mountCadEditor(container, { document: draft, onBack, onSaveDocum
       if (key === "enter") {
         if (!event.repeat) setOffsetTarget(true);
       } else if (key === "backspace") {
-        offsetInput.value = offsetInput.value.slice(0, -1);
-        setOffsetTarget();
-      } else if (/^\d$/.test(key) || ((key === "." || key === ",") && !/[.,]/.test(offsetInput.value))) {
-        if (offsetInput.value.length < offsetInput.maxLength) offsetInput.value += key;
-        setOffsetTarget();
+        if (!offsetPreview.applying) {
+          distanceInput = distanceInput.slice(0, -1);
+          setOffsetTarget();
+        }
+      } else if (/^\d$/.test(key) || key === "." || key === ",") {
+        if (!offsetPreview.applying && distanceInput.length < 16 && (/^\d$/.test(key) || !/[.,]/.test(distanceInput))) {
+          distanceInput += key;
+          setOffsetTarget();
+        }
       } else if (key === "escape") {
         choose("select");
       } else {

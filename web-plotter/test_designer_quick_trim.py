@@ -113,16 +113,19 @@ class QuickTrimTests(unittest.TestCase):
         with self.assertRaisesRegex(CadDesignError, "фильтр"):
             edit_design([guide, cut], "trim-quick", {**options, "canvasFilter": "unknown"})
 
-    def test_eraser_filter_prefers_notch_category_and_keeps_parent_rules(self):
+    def test_eraser_filters_reference_notch_as_guide_and_keeps_parent_rules(self):
         cut = line("cut", [0, 0], [20, 0], groupPath=["detail"])
-        mark = line("mark", [10, 0], [10, 5], reference=True, notch=True, parentId="cut")
+        guide = line("guide", [10, 0], [10, 5], reference=True, notch=True, parentId="cut")
+        notch = line("notch", [10, 0], [10, -5], notch=True, parentId="cut")
         point = {"id": "point", "type": "point", "point": [10, 0], "groupPath": ["detail"]}
-        entities = [cut, mark, point]
-        options = {"stroke": [[10, 0]], "tolerance": 0.25, "groupPath": ["detail"]}
-        for category, expected in (("notches", [cut, point]), ("guides", [cut, mark]), ("cut", [point])):
-            with self.subTest(category=category):
-                response = edit_design(entities, "trim-quick", {**options, "canvasFilter": category})
-                self.assertTrue(response["changed"])
+        entities = [cut, guide, notch, point]
+        options = {"tolerance": 0.25, "groupPath": ["detail"]}
+        cases = (("notches", [10, 3], entities), ("guides", [10, 3], [cut, notch, point]),
+                 ("notches", [10, -3], [cut, guide, point]), ("cut", [6, 0], [point]))
+        for category, hit, expected in cases:
+            with self.subTest(category=category, hit=hit):
+                response = edit_design(entities, "trim-quick", {**options, "canvasFilter": category, "stroke": [hit]})
+                self.assertEqual(response["changed"], expected != entities)
                 self.assertEqual(response["entities"], validate_design(expected))
 
     def test_eraser_respects_independent_geometry_layers_including_none(self):

@@ -54,67 +54,17 @@ a.button:focus-visible {
   background: #eee radial-gradient(#bcbcbc .6px, transparent .6px) 0 0 / 20px 20px;
 }
 
-#layout-workplace .drawing-actions .button,
-#layout-workplace .launch-controls .button:not(.launch-start, .stop),
 #layout-workplace .file-panel .button {
   min-height: 40px;
   font-size: 14px;
 }
 
-#layout-workplace .drawing-actions .button {
-  flex-basis: 40%;
-  white-space: normal;
-}
-
-#layout-workplace .launch-panel .launch-summary h2,
-#layout-workplace .motion-panel h2,
 #layout-workplace .layout-panel h2 {
   font-size: 17px;
 }
 
 #layout-workplace .run-statistics {
   background: var(--plotter-paper);
-}
-
-.machine-state:is(.connected, .busy, .offline) {
-  border: 1px solid var(--plotter-edge);
-  color: var(--plotter-ink);
-  background: var(--plotter-white);
-}
-
-.machine-state .status-dot {
-  width: 8px;
-  height: 8px;
-}
-
-.machine-state.connected .status-dot {
-  background: var(--plotter-black);
-}
-
-.machine-state.busy {
-  border-color: var(--plotter-mid);
-  background: #ddd;
-}
-
-.machine-state.busy .status-dot {
-  transform: rotate(45deg);
-  border-radius: 1px;
-  background: var(--plotter-black);
-}
-
-.machine-state.offline .status-dot {
-  border: 1.5px solid var(--plotter-mid);
-  background: var(--plotter-white);
-}
-
-.demo-switch[aria-checked="true"] {
-  border-color: var(--plotter-black);
-  color: var(--plotter-ink);
-  background: #e7e7e7;
-}
-
-.demo-switch[aria-checked="true"] .demo-switch-track {
-  background: var(--plotter-black);
 }
 
 #run-state[data-state="running"] {
@@ -133,7 +83,6 @@ a.button:focus-visible {
   background: var(--plotter-white);
 }
 
-#arm-button.armed:not(:disabled),
 #clamp-button.lowered:not(:disabled),
 #vacuum-button.enabled:not(:disabled) {
   border-color: var(--plotter-black);
@@ -141,7 +90,6 @@ a.button:focus-visible {
   background: var(--plotter-black);
 }
 
-#arm-button.armed:not(:disabled):hover,
 #clamp-button.lowered:not(:disabled):hover,
 #vacuum-button.enabled:not(:disabled):hover {
   border-color: #333;
@@ -149,7 +97,6 @@ a.button:focus-visible {
   background: #333;
 }
 
-#arm-button.armed:disabled,
 #clamp-button.lowered:disabled,
 #vacuum-button.enabled:disabled {
   border-color: var(--plotter-mid);
@@ -158,13 +105,10 @@ a.button:focus-visible {
 }
 
 .job-actions .stop:not(:disabled) {
-  min-height: 46px;
-  border: 2px solid var(--plotter-black);
+  border-color: var(--plotter-black);
   color: var(--plotter-white);
   background: var(--plotter-black);
   box-shadow: inset 0 0 0 1px var(--plotter-white);
-  font-size: 16px;
-  font-weight: 850;
 }
 
 .job-actions .stop:not(:disabled):hover {
@@ -184,18 +128,6 @@ a.button:focus-visible {
   border-inline-start: 3px solid var(--plotter-black);
   color: var(--plotter-ink);
   background: var(--plotter-paper);
-}
-
-.motion-controls .jog,
-.motion-controls :is(.jog.left, .jog.right) {
-  --jog-ink: var(--plotter-ink);
-  --jog-soft: #e9e9e9;
-  --jog-muted: var(--plotter-mid);
-  --jog-bold: var(--plotter-black);
-}
-
-.motion-actions :is([data-operation="home"], [data-operation="set-zero"], [data-operation="go-zero"]) {
-  --operation-color: var(--plotter-ink);
 }
 
 .simulation-short-cuts {
@@ -403,16 +335,7 @@ a.button:focus-visible {
   }
 
   #layout-workplace .canvas-stage {
-    --canvas-tool-size: 50px;
-  }
-
-  #layout-workplace .launch-controls {
-    --panel-width: clamp(290px, 24vw, 366px);
-  }
-
-  #layout-workplace .canvas-controls {
-    --panel-width: clamp(310px, 27vw, 408px);
-    --jog-size: 50px;
+    --canvas-tool-size: 54px;
   }
 
   #layout-workplace .layout-panel {
@@ -422,15 +345,13 @@ a.button:focus-visible {
 }
 
 @media (min-width: 1600px) and (min-height: 850px) {
-  #layout-workplace .drawing-actions .button,
-  #layout-workplace .launch-controls .button:not(.launch-start, .stop),
   #layout-workplace .file-panel .button {
     min-height: 44px;
     font-size: 15px;
   }
 
   #layout-workplace .canvas-stage {
-    --canvas-tool-size: 54px;
+    --canvas-tool-size: 58px;
   }
 }
 
@@ -445,33 +366,13 @@ a.button:focus-visible {
 
   #layout-workplace .canvas-stage {
     grid-column: 1 / -1;
-    height: clamp(300px, 64dvh, 590px);
-  }
-
-  #layout-workplace :is(.launch-controls, .canvas-controls) {
-    position: static;
-    max-height: none;
-    margin: 0 8px 8px;
-    width: min(var(--panel-width), calc(100% - 16px));
-  }
-
-  #layout-workplace .launch-controls {
-    overflow: visible;
-    padding: 0;
-  }
-
-  #layout-workplace .canvas-controls {
-    justify-self: end;
-  }
-
-  #layout-workplace .drawing-actions .button {
-    flex-basis: auto;
+    --canvas-drawing-height: clamp(300px, 64dvh, 590px);
+    height: var(--canvas-drawing-height);
   }
 }
 
 @container (max-width: 520px) {
   #layout-workplace .drawing-viewport { grid-template-columns: minmax(0, 1fr); }
-  #layout-workplace :is(.launch-controls, .canvas-controls) { width: calc(100% - 16px); }
 }
 
 @media (max-width: 400px) {

@@ -1,5 +1,6 @@
 """Deterministic nesting on a roll with section-aware layout selection."""
 
+from bisect import bisect_left, bisect_right
 from collections import defaultdict, deque
 from dataclasses import dataclass
 from functools import lru_cache
@@ -7,6 +8,9 @@ from math import atan2, cos, degrees, dist, fsum, radians, sin
 from random import Random
 
 from ezdxf.math.triangulation import mapbox_earcut_2d
+from shapely import LineString, Polygon, union_all
+from shapely.affinity import translate
+from shapely.errors import GEOSException
 
 from cad import MAX_ABS_COORDINATE_MM, MAX_ENTITIES, MAX_POINTS, has_notch_role, repair_closed_contours
 from contour_packing import MAX_PARTS as MAX_CONTOUR_PARTS, ROUNDING_ALLOWANCE_MM, compact_contour_layout
@@ -31,6 +35,8 @@ MAX_ANGLE_REFINEMENTS = 12
 MAX_PART_NUMBER = (1 << 53) - 1
 MAX_ORDER_TRIALS = 1600
 ORDER_SEARCH_BUDGET = 70_000
+ROTATED_ORDER_TRIALS = 360
+PASS_CLEARANCE_PADDING_MM = 0.003
 MAX_CONTOUR_POINTS = 128
 MAX_CLEARANCE_TESTS = 200_000
 MAX_CONTOUR_ROTATION_PARTS = 20
@@ -959,10 +965,11 @@ def _continuous_layout(pieces, usable_y, gap, sort_key, *, usable_length=None):
     return positions
 
 
-def _layout_pages(positions, parts, source, rotation_boxes, start_margin, page_length, projected_x, closed_paths):
+def _layout_pages(positions, parts, source, rotation_boxes, start_margin, page_length, projected_x, closed_paths,
+                  next_pass_margin):
     end_x = start_margin + max(x + length for x, _, _, length, _ in positions.values())
     if end_x <= page_length + GEOMETRY_EPSILON:
-        return end_x, 1, True
+        return end_x, [], True
     extents = [None] * len(source)
     for index, (x, _, angle, _, _) in positions.items():
         part = parts[index]
@@ -985,18 +992,54 @@ def _layout_pages(positions, parts, source, rotation_boxes, start_margin, page_l
             low, high = projected_x[key]
             extents[member] = (offset + low, 0.0, offset + high, 0.0)
     cuts, issues = roll_page_boundaries(extents, end_x, page_length, (part.indices for part in parts),
-                                       closed_paths=closed_paths)
-    return end_x, len(cuts) + 1 if not issues else 0, not issues
+                                       closed_paths=closed_paths, next_pass_margin_mm=next_pass_margin)
+    return end_x, cuts, not issues
 
 
-def _search_orders(pieces, usable_x, usable_y, gap, consider):
+def _pass_clearance_shifts(positions, cuts, start_margin, margin, *, seams=False):
+    starts = sorted(x for x, _, _, _, _ in positions.values())
+    ends = sorted(x + length for x, _, _, length, _ in positions.values())
+    shifts = {}
+    for previous, cut in zip((0.0, *cuts), cuts):
+        boundary = cut - start_margin
+        before = bisect_left(starts, boundary - GEOMETRY_EPSILON)
+        ended = bisect_right(ends, boundary + GEOMETRY_EPSILON)
+        if before == len(starts) or ended == 0 or (ended < before) != seams:
+            continue
+        preceding = ends[ended - 1]
+        if preceding < previous - start_margin:
+            continue
+        following = starts[before]
+        if following - boundary >= margin - GEOMETRY_EPSILON:
+            continue
+        extra = margin + PASS_CLEARANCE_PADDING_MM - (following - preceding)
+        shifts[following] = max(shifts.get(following, 0), extra)
+    return shifts
+
+
+def _shift_after_passes(positions, shifts):
+    starts, offsets = [], [0.0]
+    for start, amount in sorted(shifts.items()):
+        if amount > GEOMETRY_EPSILON:
+            starts.append(start)
+            offsets.append(offsets[-1] + amount)
+    if not starts:
+        return None
+    return {index: (x + offsets[bisect_right(starts, x)], y, angle, length, width)
+            for index, (x, y, angle, length, width) in positions.items()}
+
+
+def _search_orders(pieces, usable_x, usable_y, gap, consider, *, initial=None):
     """Try alternative placement sequences with a fixed work budget and seed."""
-    if len(pieces) < 6:
+    if len(pieces) < (4 if initial is not None else 6):
         return
-    trial_count = min(MAX_ORDER_TRIALS, ORDER_SEARCH_BUDGET // sum(len(variants) for _, variants in pieces))
+    max_trials = MAX_ORDER_TRIALS if initial is None else ROTATED_ORDER_TRIALS
+    trial_count = min(max_trials, ORDER_SEARCH_BUDGET // sum(len(variants) for _, variants in pieces))
     if trial_count < 40:
         return
-    dimensions = {index: variants[0][1:] for index, variants in pieces}
+    dimensions = {index: next((variant[1:] for variant in variants
+                               if initial is not None and initial[index][2] == variant[0]), variants[0][1:])
+                  for index, variants in pieces}
     random = Random(57)
     seen = set()
     feasible, blocked = [], []
@@ -1010,7 +1053,7 @@ def _search_orders(pieces, usable_x, usable_y, gap, consider):
         if trial < 60:
             weight = 2 * trial / 59
             order = sorted(dimensions, key=lambda index: priority(index, weight, 2 - weight))
-        elif trial < 350 or trial % 10 == 0 or not pool:
+        elif trial < min(350, max_trials // 4) or trial % 10 == 0 or not pool:
             order = sorted(dimensions, key=lambda index: priority(index, random.uniform(.85, 1.15),
                                                                   random.uniform(.85, 1.15)))
         else:
@@ -1038,25 +1081,67 @@ def _search_orders(pieces, usable_x, usable_y, gap, consider):
             del pool[12:]
 
 
-def _existing_layout(parts, usable_y, gap, outline_at=None):
+def _placed_contours_clear(parts, source, positions, gap):
+    """Check detailed closed parts and their marks at the input coordinates."""
+    clearance = max(gap, ROUNDING_ALLOWANCE_MM)
+    active = []
+    try:
+        for index, (x, y, _, length, width) in sorted(positions.items(), key=lambda item: item[1][0]):
+            part = parts[index]
+            closed = [Polygon(source[member].points) for member in part.indices if source[member].closed]
+            if not closed or any(not shape.is_valid or shape.area <= GEOMETRY_EPSILON for shape in closed):
+                return False
+            occupied = union_all(closed)
+            notches = []
+            for member in part.indices:
+                path = source[member]
+                if not path.closed:
+                    line = LineString(path.points)
+                    if path.notch:
+                        notches.append(line)
+                    elif not occupied.covers(line):
+                        # An open exterior cut could be an incomplete outline.
+                        return False
+            if notches:
+                occupied = union_all((occupied, *notches))
+            occupied = translate(occupied, xoff=x - part.box.min_x, yoff=y - part.box.min_y)
+            box = Box(x, y, x + length, y + width)
+            active = [(other, shape) for other, shape in active if other.max_x + clearance >= box.min_x]
+            search = box.expanded(clearance)
+            if any(search.overlaps(other) and occupied.distance(shape) < clearance - GEOMETRY_EPSILON
+                   for other, shape in active):
+                return False
+            active.append((box, occupied))
+    except (GEOSException, ValueError):
+        return False
+    return True
+
+
+def _existing_layout(parts, usable_y, gap, outline_at=None, *, source=None):
     """Keep a compact input when its footprints already respect width and clearance."""
     if len(parts) > 300:
         return None
     first_x = min(part.box.min_x for part in parts)
     first_y = min(part.box.min_y for part in parts)
-    if max(part.box.max_y for part in parts) - first_y > usable_y:
+    excess_width = max(part.box.max_y for part in parts) - first_y - usable_y
+    if excess_width > 0 and (source is None or any(part.box.width > usable_y for part in parts)):
         return None
-    positions = {index: (part.box.min_x - first_x, part.box.min_y - first_y, 0, part.box.length, part.box.width)
+    # A centered shift keeps the original spacing except for pieces that need
+    # to move back inside a narrower strip. Verify the resulting clearance.
+    origin_y = first_y + max(0.0, excess_width / 2)
+    positions = {index: (part.box.min_x - first_x,
+                         max(0.0, min(part.box.min_y - origin_y, usable_y - part.box.width)),
+                         0, part.box.length, part.box.width)
                  for index, part in enumerate(parts)}
     if outline_at is not None:
         return positions if _contours_clear(positions, outline_at, gap) else None
     active = []
-    for part in sorted(parts, key=lambda part: part.box.min_x):
-        box = part.box
+    for x, y, _, length, width in sorted(positions.values(), key=lambda position: position[0]):
+        box = Box(x, y, x + length, y + width)
         active = [other for other in active if box.min_x < other.max_x + gap - GEOMETRY_EPSILON]
         if any(box.min_y < other.max_y + gap - GEOMETRY_EPSILON
                and other.min_y < box.max_y + gap - GEOMETRY_EPSILON for other in active):
-            return None
+            return positions if source is not None and _placed_contours_clear(parts, source, positions, gap) else None
         active.append(box)
     return positions
 
@@ -1075,22 +1160,27 @@ def _reorder_bands(positions, gap, consider):
         return
 
     original = list(range(len(bands)))
+
+    def place_bands(order, *, compact=False):
+        shifted = {}
+        start = starts[0]
+        for slot, band in enumerate(order):
+            for index in bands[band]:
+                x, y, angle, length, width = positions[index]
+                shifted[index] = (start + (x - starts[band]), y, angle, length, width)
+            start += ends[band] - starts[band]
+            if slot + 1 < len(bands):
+                start += gap if compact else starts[slot + 1] - ends[slot]
+        consider(shifted)
+
+    place_bands(original, compact=True)
     for first in original:
         for last in original:
-            if last == first:
-                continue
-            order = original.copy()
-            order.insert(last, order.pop(first))
-            shifted = {}
-            start = starts[0]
-            for slot, band in enumerate(order):
-                for index in bands[band]:
-                    x, y, angle, length, width = positions[index]
-                    shifted[index] = (start + (x - starts[band]), y, angle, length, width)
-                start += ends[band] - starts[band]
-                if slot + 1 < len(bands):
-                    start += starts[slot + 1] - ends[slot]
-            consider(shifted)
+            if last != first:
+                order = original.copy()
+                order.insert(last, order.pop(first))
+                place_bands(order)
+                place_bands(order, compact=True)
 
 
 def _contour_variants(positions, pieces, rotation_boxes, hulls, outlines, *, keep_angle):
@@ -1115,7 +1205,8 @@ def _contour_variants(positions, pieces, rotation_boxes, hulls, outlines, *, kee
     return variants
 
 
-def nest_paths(paths, *, width_mm, gap_mm, margin_mm, rotation, page_length_mm, length_mm=None):
+def nest_paths(paths, *, width_mm, gap_mm, margin_mm, rotation, page_length_mm, length_mm=None,
+               next_pass_margin_mm=0):
     """Lay out complete pieces without rescaling or reflecting the source paths.
 
     X runs along the material and Y across it. Compare layouts that preserve
@@ -1125,6 +1216,7 @@ def nest_paths(paths, *, width_mm, gap_mm, margin_mm, rotation, page_length_mm, 
     material_length = None if length_mm is None else number(length_mm, "Длина полотна, мм", 1, MAX_ABS_COORDINATE_MM)
     page_length = number(page_length_mm, "Длина рабочего прохода, мм", 1, MAX_ABS_COORDINATE_MM)
     margin = number(margin_mm, "Отступ от края, мм", 0, width / 2)
+    next_pass_margin = number(next_pass_margin_mm, "Отступ в начале прохода, мм", 0, page_length)
     spacing = number(gap_mm, "Зазор между деталями, мм", 0, MAX_ABS_COORDINATE_MM)
     if rotation not in ("none", "any", "half", "quarter"):
         raise PlotterError("Выберите допустимый поворот деталей.")
@@ -1208,19 +1300,35 @@ def nest_paths(paths, *, width_mm, gap_mm, margin_mm, rotation, page_length_mm, 
     projected_x = {}
     closed_paths = tuple(path.closed for path in source)
 
+    def page_layout(candidate):
+        return _layout_pages(candidate, parts, source, rotation_boxes, start_margin,
+                             page_length, projected_x, closed_paths, next_pass_margin)
+
     def consider(candidate, *, keep_on_tie=False):
         nonlocal best
-        length, pages, fits = _layout_pages(candidate, parts, source, rotation_boxes, start_margin,
-                                            page_length, projected_x, closed_paths)
-        outside_material = material_length is not None and length + margin > material_length + GEOMETRY_EPSILON
-        priority = 2 if outside_material else int(not fits)
-        score = (priority, length, pages)
-        if (best is None or score[0] < best[0][0] or score[0] == best[0][0]
-                and (length < best[0][1] - GEOMETRY_EPSILON
-                     or abs(length - best[0][1]) <= GEOMETRY_EPSILON
-                     and (pages < best[0][2] or keep_on_tie and pages == best[0][2]))):
-            best = (score, candidate)
-        return score
+        candidate_score = None
+        for attempt in range(3):
+            length, cuts, fits = page_layout(candidate)
+            outside = material_length is not None and length + margin > material_length + GEOMETRY_EPSILON
+            shifts = (_pass_clearance_shifts(candidate, cuts, start_margin, next_pass_margin)
+                      if next_pass_margin and cuts and not outside else {})
+            priority = 3 if outside else 2 if not fits else int(bool(shifts))
+            pages = len(cuts) + 1 if fits else 0
+            score = (priority, length, pages)
+            candidate_score = score if candidate_score is None else min(candidate_score, score)
+            if (best is None or priority < best[0][0] or priority == best[0][0]
+                    and (length < best[0][1] - GEOMETRY_EPSILON
+                         or abs(length - best[0][1]) <= GEOMETRY_EPSILON
+                         and (pages < best[0][2] or keep_on_tie and pages == best[0][2]))):
+                best = (score, candidate)
+            if (not shifts or attempt == 2
+                    or best[0][0] == 0 and length >= best[0][1] - GEOMETRY_EPSILON):
+                break
+            shifted = _shift_after_passes(candidate, shifts)
+            if shifted is None:
+                break
+            candidate = shifted
+        return candidate_score
 
     variants_sets = []
     for variants_by_part in (unrotated, orthogonal, pieces):
@@ -1257,7 +1365,9 @@ def nest_paths(paths, *, width_mm, gap_mm, margin_mm, rotation, page_length_mm, 
                     consider(continuous)
 
     _search_orders(variants_sets[0], usable_x, usable_y, gap, consider)
-    existing = _existing_layout(parts, usable_y, gap)
+    for variants_by_part in variants_sets[1:]:
+        _search_orders(variants_by_part, usable_x, usable_y, gap, consider, initial=best[1])
+    existing = _existing_layout(parts, usable_y, gap, source=source)
     if existing is not None:
         consider(existing)
 
@@ -1306,9 +1416,7 @@ def nest_paths(paths, *, width_mm, gap_mm, margin_mm, rotation, page_length_mm, 
             existing = _existing_layout(parts, usable_y, gap, outline_at)
             if existing is not None:
                 consider(existing, keep_on_tie=True)
-            if best[1] is compacted or best[1] is existing:
-                # Keep the contour clearance between reordered bands.
-                band_gap = max(gap, ROUNDING_ALLOWANCE_MM)
+            band_gap = max(gap, ROUNDING_ALLOWANCE_MM)
             contour_shapes = (footprint, outline_at)
         else:
             contour_shapes = (lambda index, angle: (hull_at(index, angle),), hull_at)
@@ -1340,10 +1448,27 @@ def nest_paths(paths, *, width_mm, gap_mm, margin_mm, rotation, page_length_mm, 
                         consider(candidate)
 
     (priority, _, pages), positions = best
-    if priority == 2:
+    if priority == 3:
         raise PlotterError(f"Не удалось разместить все детали на полотне длиной {material_length:g} мм с заданными отступами.")
     if material_length is not None and priority == 1:
+        raise PlotterError(f"Не удалось оставить отступы между проходами на полотне длиной {material_length:g} мм.")
+    if material_length is not None and priority == 2:
         raise PlotterError(f"Не удалось разложить детали на полотне длиной {material_length:g} мм с допустимым разбиением на проходы.")
+    if (next_pass_margin and not priority and pages > 1 and len(parts) <= 300
+            and all(angle == 0 for _, _, angle, _, _ in positions.values())):
+        # Beside a seam, only move the later short groups if the actual cuts,
+        # including notches on the stationary overlength pieces, stay clear.
+        _, cuts, _ = page_layout(positions)
+        shifts = _pass_clearance_shifts(positions, cuts, start_margin, next_pass_margin, seams=True)
+        shifted = _shift_after_passes(positions, shifts)
+        if shifted is not None:
+            length, new_cuts, fits = page_layout(shifted)
+            if (fits and len(new_cuts) <= len(cuts)
+                    and (material_length is None or length + margin <= material_length + GEOMETRY_EPSILON)
+                    and not _pass_clearance_shifts(shifted, new_cuts, start_margin, next_pass_margin)
+                    and len(_pass_clearance_shifts(shifted, new_cuts, start_margin, next_pass_margin, seams=True)) < len(shifts)
+                    and _placed_contours_clear(parts, source, shifted, gap)):
+                positions, pages = shifted, len(new_cuts) + 1
     result = [None] * len(source)
     notches = _notch_indices(paths)
     placements = []

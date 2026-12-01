@@ -24,6 +24,7 @@
     <symbol id="i-undo" viewBox="0 0 24 24"><path d="m8 5-5 5 5 5m-5-5h12a5 5 0 0 1 0 10h-4"/></symbol>
     <symbol id="i-redo" viewBox="0 0 24 24"><path d="m16 5 5 5-5 5m5-5H9a5 5 0 0 0 0 10h4"/></symbol>
     <symbol id="i-ruler" viewBox="0 0 24 24"><rect x="2.5" y="7" width="19" height="10" rx="2" transform="rotate(-40 12 12)"/><path d="M7 7v4m5-4v3m5-3v4" transform="rotate(-40 12 12)"/></symbol>
+    <symbol id="i-power" viewBox="0 0 24 24"><path d="M12 2v9m5.7-6a9 9 0 1 1-11.4 0"/></symbol>
     <symbol id="i-play" viewBox="0 0 24 24"><path d="m8 5 12 7-12 7V5Z"/></symbol>
     <symbol id="i-pause" viewBox="0 0 24 24"><path d="M9 5v14m6-14v14"/></symbol>
     <symbol id="i-stop" viewBox="0 0 24 24"><rect x="6" y="6" width="12" height="12" rx="1"/></symbol>
@@ -48,6 +49,7 @@
     <symbol id="i-nest" viewBox="0 0 24 24"><rect x="3" y="3" width="18" height="18" rx="2"/><path d="M7 7h4v10H7zM14 7h3v4h-3zM14 14h3v3h-3z"/></symbol>
     <symbol id="i-lock" viewBox="0 0 24 24"><rect x="5" y="10" width="14" height="11" rx="2"/><path d="M8 10V7a4 4 0 0 1 8 0v3m-4 4v3"/></symbol>
     <symbol id="i-sliders" viewBox="0 0 24 24"><path d="M4 6h5m4 0h7M4 12h11m4 0h1M4 18h2m4 0h10"/><circle cx="11" cy="6" r="2"/><circle cx="17" cy="12" r="2"/><circle cx="8" cy="18" r="2"/></symbol>
+    <symbol id="i-gear" viewBox="0 0 24 24"><path d="m9 3-.6 2.3-2 .9L4.2 5.5l-2 3.5L4 10.7v2.6L2.2 15l2 3.5 2.2-.7 2 .9L9 21h4l.6-2.3 2-.9 2.2.7 2-3.5-1.8-1.7v-2.6L19.8 9l-2-3.5-2.2.7-2-.9L13 3Z" transform="translate(1)"/><circle cx="12" cy="12" r="3"/></symbol>
     <symbol id="i-route" viewBox="0 0 24 24"><circle cx="5" cy="5" r="2"/><circle cx="19" cy="19" r="2"/><path d="M7 5h9a3.5 3.5 0 1 1 0 7H8a3.5 3.5 0 1 0 0 7h9"/></symbol>
     <symbol id="i-x" viewBox="0 0 24 24"><path d="m6 6 12 12M18 6 6 18"/></symbol>
     <symbol id="i-check" viewBox="0 0 24 24"><path d="m5 12 4 4L19 6"/></symbol>
@@ -122,50 +124,84 @@
       <div class="drawing-main">
       <div class="drawing-viewport" id="viewport">
         <div class="canvas-stage">
-          <div class="canvas-cut-status" id="canvas-cut-status" hidden>
-            <span class="canvas-status-mode" id="canvas-cut-mode"></span>
-            <strong id="canvas-cut-page"></strong><span id="canvas-cut-count"></span>
-          </div>
-          <div class="canvas-section-tools" id="canvas-section-tools" role="group" aria-label="Навигация по проходам" hidden>
-            <button class="icon-button" id="section-prev" type="button" title="Предыдущий проход" aria-label="Предыдущий проход"><svg class="icon" aria-hidden="true"><use href="#i-arrow-left"/></svg></button>
-            <button class="section-focus" id="section-focus" type="button" title="Приблизить проход"></button>
-            <button class="icon-button" id="section-next" type="button" title="Следующий проход" aria-label="Следующий проход"><svg class="icon" aria-hidden="true"><use href="#i-arrow-right"/></svg></button>
-          </div>
-          <div class="fabric-nap" id="fabric-nap" hidden>
-            <button class="fabric-nap-arrow" id="fabric-nap-toggle" type="button" aria-pressed="false" aria-describedby="fabric-nap-direction">
-              <svg class="fabric-nap-mark" viewBox="0 0 48 72" aria-hidden="true">
-                <path class="fabric-nap-shaft" d="M24 2 43 28 28 22V69H20V22L5 28Z"/>
-                <path class="fabric-nap-fibres" d="m10 41 5-5m-5 17 5-5m18-12 5 5m-5 7 5 5"/>
-              </svg>
-              <span>Направление ворса</span>
-            </button>
-            <span id="fabric-nap-direction" class="visually-hidden" role="status">Вверх</span>
-            <span class="fabric-nap-note" id="fabric-nap-note" hidden>Только просмотр</span>
-          </div>
-          <div class="canvas-tools">
-            <div class="tool-row" role="group" aria-label="Инструменты канваса">
-              <button class="icon-button selected" id="select-tool" type="button" title="Двойной щелчок открывает меню детали. Alt отключает привязку при перетаскивании" aria-label="Выделить контуры щелчком или рамкой" aria-pressed="true"><svg class="icon" aria-hidden="true"><use href="#i-cursor"/></svg></button>
-              <button class="icon-button" id="fit-tool" type="button" title="Показать полотно целиком" aria-label="Показать полотно целиком"><svg class="icon" aria-hidden="true"><use href="#i-fit"/></svg></button>
-              <button class="icon-button" id="measure-tool" type="button" title="Линейка (L)" aria-label="Линейка" aria-keyshortcuts="L" aria-pressed="false" disabled><svg class="icon" aria-hidden="true"><use href="#i-ruler"/></svg></button>
+          <div class="canvas-top-controls">
+            <div class="operator-toolbar">
+              <div class="operator-toolbar-row">
+                <div class="canvas-section-tools" id="canvas-section-tools" role="group" aria-label="Навигация по проходам" hidden>
+                  <button class="icon-button" id="section-prev" type="button" title="Предыдущий проход" aria-label="Предыдущий проход"><svg class="icon" aria-hidden="true"><use href="#i-arrow-left"/></svg></button>
+                  <button class="section-focus" id="section-focus" type="button" title="Приблизить проход"></button>
+                  <button class="icon-button" id="section-next" type="button" title="Следующий проход" aria-label="Следующий проход"><svg class="icon" aria-hidden="true"><use href="#i-arrow-right"/></svg></button>
+                </div>
+                <div class="operator-transport" role="group" aria-label="Управление раскроем">
+                  <div class="upload-row" id="job-prepare-actions" hidden>
+                    <button class="button primary launch-start" id="roll-advance-button" type="button" hidden disabled>Подтянуть следующий проход</button>
+                    <button class="button primary launch-start" id="controller-upload-button" type="button" disabled><svg class="icon" aria-hidden="true"><use href="#i-play"/></svg><span>Старт</span></button>
+                  </div>
+                  <div class="action-row job-actions" id="job-action-row" hidden>
+                    <button class="button" id="pause-button" type="button" data-operation="pause-cut" hidden disabled><svg class="icon" aria-hidden="true"><use href="#i-pause"/></svg><span>Пауза</span></button>
+                    <button class="button stop" id="cancel-button" type="button" data-operation="cancel-cut" title="Отменить раскрой" aria-label="Стоп — отменить раскрой" hidden disabled><svg class="icon" aria-hidden="true"><use href="#i-stop"/></svg><span>Стоп</span></button>
+                  </div>
+                </div>
+              </div>
+              <div class="operator-launch-options">
+                <p class="job-status" id="loaded-job" role="status">Откройте DXF или DWG</p>
+                <label class="job-verification" id="manual-auto-run" hidden>
+                  <input id="manual-auto-run-off" type="checkbox" autocomplete="off" checked><span>Проверить, что Auto Run выключен</span>
+                </label>
+                <input id="job-verified" type="checkbox" autocomplete="off" hidden checked>
+                <p id="machine-feedback" class="machine-feedback" role="status" hidden></p>
+              </div>
             </div>
-            <div class="tool-row canvas-history" role="group" aria-label="История правок">
-              <button class="icon-button" id="undo-tool" type="button" title="Отменить (Ctrl+Z)" aria-label="Отменить" aria-keyshortcuts="Control+Z Meta+Z" disabled><svg class="icon" aria-hidden="true"><use href="#i-undo"/></svg></button>
-              <button class="icon-button" id="redo-tool" type="button" title="Повторить (Ctrl+Shift+Z)" aria-label="Повторить" aria-keyshortcuts="Control+Shift+Z Meta+Shift+Z Control+Y" disabled><svg class="icon" aria-hidden="true"><use href="#i-redo"/></svg></button>
+            <div class="canvas-toolbox">
+              <div class="canvas-tools">
+                <div class="tool-row" role="group" aria-label="Инструменты канваса">
+                  <button class="icon-button selected" id="select-tool" type="button" title="Двойной щелчок открывает меню детали. Alt отключает привязку при перетаскивании" aria-label="Выделить контуры щелчком или рамкой" aria-pressed="true"><svg class="icon" aria-hidden="true"><use href="#i-cursor"/></svg></button>
+                  <button class="icon-button" id="fit-tool" type="button" title="Показать полотно целиком" aria-label="Показать полотно целиком"><svg class="icon" aria-hidden="true"><use href="#i-fit"/></svg></button>
+                  <button class="icon-button" id="measure-tool" type="button" title="Линейка (L)" aria-label="Линейка" aria-keyshortcuts="L" aria-pressed="false" disabled><svg class="icon" aria-hidden="true"><use href="#i-ruler"/></svg></button>
+                </div>
+                <div class="tool-row canvas-history" role="group" aria-label="История правок">
+                  <button class="icon-button" id="undo-tool" type="button" title="Отменить (Ctrl+Z)" aria-label="Отменить" aria-keyshortcuts="Control+Z Meta+Z" disabled><svg class="icon" aria-hidden="true"><use href="#i-undo"/></svg></button>
+                  <button class="icon-button" id="redo-tool" type="button" title="Повторить (Ctrl+Shift+Z)" aria-label="Повторить" aria-keyshortcuts="Control+Shift+Z Meta+Shift+Z Control+Y" disabled><svg class="icon" aria-hidden="true"><use href="#i-redo"/></svg></button>
+                </div>
+              </div>
+              <div class="drawing-actions" id="drawing-actions" role="group" aria-label="Инструменты раскладки">
+                <button class="button primary" id="nest-button" type="button" aria-haspopup="dialog" disabled><svg class="icon" aria-hidden="true"><use href="#i-nest"/></svg><span>Автораскладка</span></button>
+                <button class="button" id="section-settings-toggle" type="button" aria-haspopup="dialog" aria-controls="section-settings-dialog" hidden><svg class="icon" aria-hidden="true"><use href="#i-gear"/></svg><span id="section-settings-label">Настройки проходов</span></button>
+                <div id="fabric-nap" hidden>
+                  <button class="button" id="fabric-nap-toggle" type="button" aria-label="Направление ворса" aria-pressed="false" aria-describedby="fabric-nap-direction">
+                    <svg class="fabric-nap-mark" viewBox="0 0 48 72" aria-hidden="true">
+                      <path class="fabric-nap-shaft" d="M24 2 43 28 28 22V69H20V22L5 28Z"/>
+                      <path class="fabric-nap-fibres" d="m10 41 5-5m-5 17 5-5m18-12 5 5m-5 7 5 5"/>
+                    </svg>
+                    <span>Направление ворса<small class="fabric-nap-note" id="fabric-nap-note" hidden>Только просмотр</small></span>
+                  </button>
+                  <span id="fabric-nap-direction" class="visually-hidden" role="status">Вверх</span>
+                </div>
+                <button class="button" id="simulation-button" type="button" disabled><svg class="icon" aria-hidden="true"><use href="#i-play"/></svg><span>Симуляция</span></button>
+                <button class="button" id="optimize-button" type="button" title="Оптимизировать маршрут реза" aria-haspopup="dialog" hidden disabled><svg class="icon" aria-hidden="true"><use href="#i-route"/></svg>Оптимизировать</button>
+                <button class="button" id="contour-check-button" type="button" title="Проверить незамкнутые контуры" aria-haspopup="dialog" hidden disabled><svg class="icon" aria-hidden="true"><use href="#i-select-all"/></svg>Проверить контуры</button>
+              </div>
+            </div>
+            <div class="canvas-top-readouts">
+              <div class="canvas-cut-status" id="canvas-cut-status" hidden>
+                <span class="canvas-status-mode" id="canvas-cut-mode"></span>
+                <strong id="canvas-cut-page"></strong><span id="canvas-cut-count"></span>
+              </div>
+              <aside id="measurement-panel" class="measurement-panel" aria-label="Линейка" hidden>
+                <div class="measurement-heading">
+                  <strong>Размеры</strong><span id="measurement-count">0 / 5</span>
+                  <button id="measurement-close" class="icon-button" type="button" aria-label="Закрыть линейку" title="Закрыть (Esc)"><svg class="icon" aria-hidden="true"><use href="#i-x"/></svg></button>
+                </div>
+                <ol id="measurement-list" class="measurement-list" hidden></ol>
+                <button id="measurement-clear-all" class="button measurement-clear-all" type="button" hidden><svg class="icon" aria-hidden="true"><use href="#i-trash"/></svg>Удалить все размеры</button>
+                <p id="measurement-hint">Укажите две точки или протяните линию</p>
+                <output id="measurement-distance" aria-live="off" hidden></output>
+                <label class="measurement-notch-option"><input type="checkbox" id="measure-notches"> Привязка к насечкам</label>
+                <span class="measurement-keys">Shift фиксирует ось · Alt отключает привязку</span>
+                <span id="measurement-announcement" class="visually-hidden" role="status"></span>
+              </aside>
             </div>
           </div>
-          <aside id="measurement-panel" class="measurement-panel" aria-label="Линейка" hidden>
-            <div class="measurement-heading">
-              <strong>Размеры</strong><span id="measurement-count">0 / 5</span>
-              <button id="measurement-close" class="icon-button" type="button" aria-label="Закрыть линейку" title="Закрыть (Esc)"><svg class="icon" aria-hidden="true"><use href="#i-x"/></svg></button>
-            </div>
-            <ol id="measurement-list" class="measurement-list" hidden></ol>
-            <button id="measurement-clear-all" class="button measurement-clear-all" type="button" hidden><svg class="icon" aria-hidden="true"><use href="#i-trash"/></svg>Удалить все размеры</button>
-            <p id="measurement-hint">Укажите две точки или протяните линию</p>
-            <output id="measurement-distance" aria-live="off" hidden></output>
-            <label class="measurement-notch-option"><input type="checkbox" id="measure-notches"> Привязка к насечкам</label>
-            <span class="measurement-keys">Shift фиксирует ось · Alt отключает привязку</span>
-            <span id="measurement-announcement" class="visually-hidden" role="status"></span>
-          </aside>
           <form id="protractor" class="protractor" aria-label="Свободный поворот" hidden>
             <label for="protractor-angle">Угол, °</label>
             <input id="protractor-angle" type="text" inputmode="decimal" autocomplete="off" required>
@@ -278,30 +314,6 @@
             <g id="ruler-layer" pointer-events="none" aria-hidden="true"></g>
           </svg>
           <div class="empty-canvas" id="empty-canvas"><button class="button" id="canvas-import" type="button"><svg class="icon"><use href="#i-upload"/></svg>Открыть чертёж</button><span>Или перетащите DXF / DWG на стол</span></div>
-        </div>
-        <div class="launch-controls" id="launch-controls">
-          <section class="machine-panel" aria-labelledby="machine-title">
-            <header class="launch-head">
-              <h2 id="machine-title">Плоттер</h2>
-              <button id="demo-switch" class="demo-switch" type="button" role="switch" aria-label="Демо-режим" aria-checked="false" disabled>
-                <span class="demo-switch-track" aria-hidden="true"></span>Демо
-              </button>
-              <div class="launch-status">
-                <span id="machine-state" class="machine-state"><span class="status-dot"></span><span id="machine-state-label">Проверяем связь</span></span>
-                <span id="machine-address" class="machine-address">—</span>
-              </div>
-            </header>
-            <span class="machine-compensation" id="sp4-compensation" hidden></span>
-            <section class="control-section" aria-label="Готовность станка">
-              <button class="button wide" id="connect-companion" type="button" hidden>Подключить помощник</button>
-              <button class="button wide" id="arm-button" type="button" disabled>Включить управление</button>
-              <div class="motion-verification" id="motion-verification" hidden>
-                <p id="motion-verification-status" role="status">Проверяем остановку. Движение заблокировано.</p>
-                <button class="button wide" id="verify-stop-button" type="button">Станок остановлен. Проверить</button>
-              </div>
-              <button type="button" class="button wide" id="run-acknowledge" hidden>Подтверждаю остановку на пульте</button>
-            </section>
-          </section>
           <section class="run-section" id="run-panel" aria-labelledby="run-title" hidden>
             <div class="section-heading"><h2 id="run-title">Ход раскроя</h2><span id="run-state"></span></div>
             <div class="cut-statistics run-statistics" id="run-statistics"></div>
@@ -309,74 +321,35 @@
               <div><dt>Проход</dt><dd id="run-page">—</dd></div><div><dt>Деталей готово</dt><dd id="run-done">—</dd></div>
             </dl>
             <div id="live-route-legend" class="live-route-legend" hidden><span>Рез</span><span>Холостой ход</span></div>
-          </section>
-          <section class="launch-panel" id="launch-panel" aria-labelledby="launch-title">
-            <header class="launch-summary">
-              <h2 id="launch-title">Пульт запуска</h2>
-              <div class="launch-file">
-                <svg class="icon" aria-hidden="true"><use href="#i-drawing-file"/></svg>
-                <div class="launch-file-info">
-                  <p class="job-identity" id="job-identity" hidden></p>
-                  <p class="job-detail" id="job-detail" hidden></p>
-                </div>
-              </div>
-            </header>
-            <div class="pass-panel" id="job-pass-frame" hidden>
-              <div class="job-page" id="job-page-field" hidden>
-                <select id="job-page" aria-label="Проходы"></select>
-                <svg class="icon" aria-hidden="true"><use href="#i-chevron-down"/></svg>
-              </div>
-              <div class="launch-pass-navigation" id="launch-pass-navigation" role="group" aria-label="Просмотр проходов" hidden>
-                <span id="launch-view-page"></span>
-                <button class="button" id="launch-next-pass" type="button" aria-label="Дальше по проходам на схеме" disabled>Дальше<svg class="icon" aria-hidden="true"><use href="#i-arrow-right"/></svg></button>
-              </div>
-              <button class="button roll-reset" id="roll-reset" type="button" hidden disabled>Начать раскрой заново</button>
-            </div>
-            <div class="launch-actions">
-              <p class="job-status" id="loaded-job" role="status">Откройте DXF или DWG</p>
-              <label class="job-verification" id="manual-auto-run" hidden>
-                <input id="manual-auto-run-off" type="checkbox" autocomplete="off" checked><span>Проверить, что Auto Run выключен</span>
-              </label>
-              <div class="upload-row" id="job-prepare-actions" hidden>
-                <button class="button primary launch-start" id="roll-advance-button" type="button" hidden disabled>Подтянуть следующий проход</button>
-                <button class="button primary launch-start" id="controller-upload-button" type="button" disabled><svg class="icon" aria-hidden="true"><use href="#i-play"/></svg><span>Старт</span></button>
-              </div>
-              <input id="job-verified" type="checkbox" autocomplete="off" hidden checked>
-              <div class="action-row job-actions" id="job-action-row" role="group" aria-label="Выполнение задания" hidden>
-                <button class="button" id="pause-button" type="button" data-operation="pause-cut" hidden disabled><svg class="icon" aria-hidden="true"><use href="#i-pause"/></svg><span>Пауза</span></button>
-                <button class="button stop" id="cancel-button" type="button" data-operation="cancel-cut" title="Отменить раскрой" aria-label="Стоп — отменить раскрой" hidden disabled><svg class="icon" aria-hidden="true"><use href="#i-stop"/></svg>Стоп</button>
-              </div>
-              <p id="machine-feedback" class="machine-feedback" role="status" hidden></p>
+            <div class="run-transition">
+              <p id="run-transition-status" role="status" hidden></p>
+              <button class="button" id="roll-reset" type="button" hidden disabled>Начать раскрой заново</button>
             </div>
           </section>
-        </div>
-        <div class="canvas-controls" id="canvas-controls">
-          <div class="drawing-actions" id="drawing-actions" role="group" aria-label="Инструменты раскладки">
-            <button class="button primary" id="nest-button" type="button" aria-haspopup="dialog" disabled><svg class="icon" aria-hidden="true"><use href="#i-nest"/></svg>Автораскладка</button>
-            <button class="button" id="optimize-button" type="button" title="Оптимизировать маршрут реза" aria-haspopup="dialog" disabled><svg class="icon" aria-hidden="true"><use href="#i-route"/></svg>Оптимизировать</button>
-            <button class="button" id="contour-check-button" type="button" title="Проверить незамкнутые контуры" aria-haspopup="dialog" disabled><svg class="icon" aria-hidden="true"><use href="#i-select-all"/></svg>Проверить контуры</button>
-            <button class="button" id="simulation-button" type="button" disabled><svg class="icon" aria-hidden="true"><use href="#i-play"/></svg>Симуляция</button>
+          <div class="launch-controls" id="launch-controls">
+            <div class="operator-machine-details">
+              <div class="motion-verification" id="motion-verification" hidden>
+                <p id="motion-verification-status" role="status">Проверяем остановку. Движение заблокировано.</p>
+                <button class="button wide" id="verify-stop-button" type="button">Станок остановлен. Проверить</button>
+              </div>
+              <button type="button" class="button" id="run-acknowledge" hidden>Подтверждаю остановку на пульте</button>
+              <button class="button" id="connect-companion" type="button" hidden>Подключить помощник</button>
+            </div>
+            <button class="button plotter-power" id="arm-button" type="button" title="Включить управление" aria-label="Включить управление" aria-pressed="false" aria-describedby="machine-state-label sp4-compensation" disabled>
+              <svg class="icon" aria-hidden="true"><use href="#i-power"/></svg>
+            </button>
+            <span class="visually-hidden" id="machine-state-label">Проверяем связь</span>
+            <span class="visually-hidden" id="sp4-compensation" hidden></span>
           </div>
-          <section class="motion-panel" aria-labelledby="motion-title">
-            <h2 id="motion-title">Перемещение</h2>
-            <div class="motion-controls">
-              <div class="jog-grid" role="group" aria-label="Перемещение по X и Y">
-                <button class="button jog up" type="button" data-controller-hold="xPlus" aria-label="Удерживать для движения X плюс" title="X плюс · удерживайте" aria-pressed="false" disabled><svg class="icon" aria-hidden="true"><use href="#i-arrow-up"/></svg></button>
-                <button class="button jog left" type="button" data-controller-hold="yPlus" aria-label="Удерживать для движения Y плюс" title="Y плюс · удерживайте" aria-pressed="false" disabled><svg class="icon" aria-hidden="true"><use href="#i-arrow-left"/></svg></button>
-                <button class="button jog-origin" id="move-to-button" type="button" aria-label="Переместить по координатам" title="Переместить по координатам" aria-haspopup="dialog" disabled><svg class="icon" aria-hidden="true"><use href="#i-axis-origin"/></svg></button>
-                <button class="button jog right" type="button" data-controller-hold="yMinus" aria-label="Удерживать для движения Y минус" title="Y минус · удерживайте" aria-pressed="false" disabled><svg class="icon" aria-hidden="true"><use href="#i-arrow-right"/></svg></button>
-                <button class="button jog down" type="button" data-controller-hold="xMinus" aria-label="Удерживать для движения X минус" title="X минус · удерживайте" aria-pressed="false" disabled><svg class="icon" aria-hidden="true"><use href="#i-arrow-down"/></svg></button>
-              </div>
-              <div class="motion-actions" role="group" aria-label="Позиции и управление материалом">
-                <button class="button" type="button" data-operation="home" disabled><svg class="icon" aria-hidden="true"><use href="#i-home"/></svg><span>Домой</span></button>
-                <button class="button" type="button" data-operation="set-zero" disabled><svg class="icon" aria-hidden="true"><use href="#i-set-zero"/></svg><span>Задать ноль</span></button>
-                <button class="button" type="button" data-operation="go-zero" disabled><svg class="icon" aria-hidden="true"><use href="#i-go-zero"/></svg><span>К нулю</span></button>
-                <button class="button material-toggle" id="clamp-button" type="button" data-operation="clamp" title="Опустить лапки" aria-describedby="clamp-control-note" aria-pressed="false" disabled><svg class="icon" aria-hidden="true"><use href="#i-lower"/></svg><span class="material-action-label">Лапки</span></button>
-                <button class="button material-toggle" id="vacuum-button" type="button" data-operation="vacuum" title="Включить вакуум" aria-pressed="false" disabled><svg class="icon" aria-hidden="true"><use href="#i-vacuum"/></svg><span class="material-action-label">Вакуум</span></button>
-              </div>
-            </div>
-            <p class="visually-hidden" id="clamp-control-note">Подъём лапок отключает вакуум и поднимает Z.</p>
-          </section>
+        </div>
+        <div class="motion-panel" id="motion-panel">
+          <div class="jog-grid" role="group" aria-label="Перемещение по X и Y">
+            <button class="button jog up" type="button" data-controller-hold="xPlus" aria-label="Удерживать для движения X плюс" title="X плюс · удерживайте" aria-pressed="false" disabled><svg class="icon" aria-hidden="true"><use href="#i-arrow-up"/></svg></button>
+            <button class="button jog left" type="button" data-controller-hold="yPlus" aria-label="Удерживать для движения Y плюс" title="Y плюс · удерживайте" aria-pressed="false" disabled><svg class="icon" aria-hidden="true"><use href="#i-arrow-left"/></svg></button>
+            <button class="button jog-origin" id="move-to-button" type="button" aria-label="Переместить по координатам" title="Переместить по координатам" aria-haspopup="dialog" disabled><svg class="icon" aria-hidden="true"><use href="#i-axis-origin"/></svg></button>
+            <button class="button jog right" type="button" data-controller-hold="yMinus" aria-label="Удерживать для движения Y минус" title="Y минус · удерживайте" aria-pressed="false" disabled><svg class="icon" aria-hidden="true"><use href="#i-arrow-right"/></svg></button>
+            <button class="button jog down" type="button" data-controller-hold="xMinus" aria-label="Удерживать для движения X минус" title="X минус · удерживайте" aria-pressed="false" disabled><svg class="icon" aria-hidden="true"><use href="#i-arrow-down"/></svg></button>
+          </div>
         </div>
         <div class="drop-overlay" id="drop-overlay" hidden><svg class="icon"><use href="#i-upload"/></svg><strong>Отпустите файл здесь</strong></div>
       </div>
@@ -392,9 +365,21 @@
         </aside>
       </div>
       <div class="workspace-dock">
+        <div class="motion-actions" role="group" aria-label="Позиции и управление материалом">
+          <button class="button" type="button" data-operation="home" disabled><svg class="icon" aria-hidden="true"><use href="#i-home"/></svg><span>Домой</span></button>
+          <button class="button" type="button" data-operation="set-zero" hidden disabled><svg class="icon" aria-hidden="true"><use href="#i-set-zero"/></svg><span>Задать ноль</span></button>
+          <button class="button" type="button" data-operation="go-zero" disabled><svg class="icon" aria-hidden="true"><use href="#i-go-zero"/></svg><span>К нулю</span></button>
+          <button class="button material-toggle" id="clamp-button" type="button" data-operation="clamp" title="Опустить лапки" aria-describedby="clamp-control-note" aria-pressed="false" disabled><svg class="icon" aria-hidden="true"><use href="#i-lower"/></svg><span class="material-action-label">Лапки</span></button>
+          <button class="button material-toggle" id="vacuum-button" type="button" data-operation="vacuum" title="Включить вакуум" aria-pressed="false" disabled><svg class="icon" aria-hidden="true"><use href="#i-vacuum"/></svg><span class="material-action-label">Вакуум</span></button>
+          <p class="visually-hidden" id="clamp-control-note">Подъём лапок отключает вакуум и поднимает Z.</p>
+        </div>
         <section class="layout-panel" aria-labelledby="layout-title">
           <div class="layout-heading">
             <h2 id="layout-title">Статистика раскладки</h2>
+            <div class="pass-legend" id="pass-legend" role="group" aria-label="Линии на схеме" hidden>
+              <span class="pass-legend-boundary" id="pass-legend-boundary">Граница проходов</span>
+              <span class="pass-legend-trim" id="pass-legend-trim">Поперечный рез</span>
+            </div>
             <p class="waste-trim-info" id="waste-trim-info" hidden></p>
           </div>
           <p id="layout-empty">Откройте чертёж для расчёта</p>
@@ -612,6 +597,42 @@
     </footer>
   </dialog>
 
+  <dialog class="plotter-dialog" id="section-settings-dialog" aria-labelledby="section-settings-title">
+    <header class="drawing-dialog-heading">
+      <h2 id="section-settings-title">Настройки проходов</h2>
+      <button class="icon-button" id="section-settings-close" type="button" aria-label="Закрыть" title="Закрыть"><svg class="icon" aria-hidden="true"><use href="#i-x"/></svg></button>
+    </header>
+    <form id="section-settings-form">
+      <div class="drawing-dialog-body section-trim-body">
+        <label class="section-trim-switch"><input id="section-trim-toggle" type="checkbox" checked autofocus> Поперечный рез в конце всех проходов</label>
+        <div class="section-trim-range" id="section-trim-range">
+          <p class="help-copy" id="section-trim-axis">Края реза для всех проходов по оси Y, мм</p>
+          <div class="drawing-fields">
+            <label>Левый край<input id="section-trim-left" type="text" inputmode="decimal" autocomplete="off" maxlength="18" aria-describedby="section-trim-axis section-trim-limits"></label>
+            <label>Правый край<input id="section-trim-right" type="text" inputmode="decimal" autocomplete="off" maxlength="18" aria-describedby="section-trim-axis section-trim-limits"></label>
+          </div>
+          <p class="help-copy" id="section-trim-limits" hidden></p>
+          <button class="button" id="section-trim-reset" type="button">По умолчанию</button>
+        </div>
+        <div class="section-sp4" role="group" aria-labelledby="section-sp4-title">
+          <h3 id="section-sp4-title">Компенсация SP4</h3>
+          <p class="help-copy" id="section-sp4-help">Действует на всю раскладку, включая детали на нескольких проходах. Допустимо от −5 до +5 мм.</p>
+          <div class="drawing-fields">
+            <label>По часовой стрелке, мм<input id="section-sp4-cw" type="text" inputmode="decimal" autocomplete="off" maxlength="18" aria-describedby="section-sp4-help"></label>
+            <label>Против часовой стрелки, мм<input id="section-sp4-ccw" type="text" inputmode="decimal" autocomplete="off" maxlength="18" aria-describedby="section-sp4-help"></label>
+          </div>
+          <button class="button" id="section-sp4-reset" type="button">Автоматические значения</button>
+        </div>
+        <p class="help-copy" id="section-trim-status" hidden></p>
+        <p class="help-copy" id="section-trim-legacy" hidden></p>
+        <p class="section-trim-error" id="section-trim-error" role="alert" hidden></p>
+      </div>
+      <footer class="dialog-actions">
+        <button class="button" id="section-settings-cancel" type="button">Отмена</button>
+        <button class="button primary" id="section-settings-apply" type="submit">Применить</button>
+      </footer>
+    </form>
+  </dialog>
   <dialog class="plotter-dialog" id="nest-dialog" aria-labelledby="nest-dialog-title">
     <header class="drawing-dialog-heading">
       <h2 id="nest-dialog-title">Автораскладка</h2>
