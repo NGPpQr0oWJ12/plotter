@@ -162,6 +162,7 @@
             <button id="measurement-clear-all" class="button measurement-clear-all" type="button" hidden><svg class="icon" aria-hidden="true"><use href="#i-trash"/></svg>Удалить все размеры</button>
             <p id="measurement-hint">Укажите две точки или протяните линию</p>
             <output id="measurement-distance" aria-live="off" hidden></output>
+            <label class="measurement-notch-option"><input type="checkbox" id="measure-notches"> Привязка к насечкам</label>
             <span class="measurement-keys">Shift фиксирует ось · Alt отключает привязку</span>
             <span id="measurement-announcement" class="visually-hidden" role="status"></span>
           </aside>
@@ -290,6 +291,7 @@
                 <span id="machine-address" class="machine-address">—</span>
               </div>
             </header>
+            <span class="machine-compensation" id="sp4-compensation" hidden></span>
             <section class="control-section" aria-label="Готовность станка">
               <button class="button wide" id="connect-companion" type="button" hidden>Подключить помощник</button>
               <button class="button wide" id="arm-button" type="button" disabled>Включить управление</button>

@@ -1392,7 +1392,7 @@ function stepEditHistory(redo = false) {
   svg.focus({ preventScroll: true });
 }
 
-function findMeasurementPoint(point, paths, pathBoxes, tolerance) {
+function findMeasurementPoint(point, paths, pathBoxes, tolerance, includeNotches = false) {
   const [x, y] = point;
   if (!Number.isFinite(tolerance) || tolerance < 0) return { point: [x, y], snapped: false };
   let bestPoint = null;
@@ -1403,7 +1403,7 @@ function findMeasurementPoint(point, paths, pathBoxes, tolerance) {
 
   for (let index = 0; index < paths.length; index++) {
     const { points, closed, notch } = paths[index];
-    if (points.length < 2) continue;
+    if (points.length < 2 || (notch && !includeNotches)) continue;
     const box = pathBoxes?.[index];
     if (box) {
       const dx = Math.max(box.minX - x, x - box.maxX, 0);
@@ -1439,7 +1439,7 @@ function measurementPoint(event, draft = null) {
   const raw = drawingPoint(event);
   const units = camera.width / svg.clientWidth;
   const match = event.altKey ? { point: raw, snapped: false }
-    : findMeasurementPoint(raw, placed, pathBoxes, MEASUREMENT_SNAP_PX * units);
+    : findMeasurementPoint(raw, placed, pathBoxes, MEASUREMENT_SNAP_PX * units, $("measure-notches").checked);
   if (!draft) return match;
   if (!event.shiftKey) {
     draft.lockedCoordinate = null;
@@ -1676,7 +1676,11 @@ function renderMeasurement(redrawSaved = false) {
   layer.replaceChildren(...markers);
 }
 
-function bounds(paths) {
+function bounds(paths, { preferContours = false } = {}) {
+  if (preferContours) {
+    const contours = paths.filter((path) => !path.notch);
+    if (contours.length) paths = contours;
+  }
   const result = { minX: Infinity, minY: Infinity, maxX: -Infinity, maxY: -Infinity };
   for (const path of paths) {
     for (const [x, y] of path.points) {
@@ -1776,7 +1780,8 @@ function normalizeAngle(angle) {
 function rotateFabricNapPaths(paths, parts) {
   const rotated = paths.slice();
   const reflect = (value, min, max) => value === min ? max : min + (max - value);
-  for (const { indices, box } of parts) {
+  for (const { indices } of parts) {
+    const box = bounds(indices.map((index) => paths[index]), { preferContours: true });
     const rotate = ([x, y]) => [reflect(x, box.minX, box.maxX), reflect(y, box.minY, box.maxY)];
     for (const index of indices) {
       const path = paths[index];
@@ -1860,7 +1865,7 @@ function rotateSelectionBy(delta, pivot = null) {
       "поворот", { keepRotation: true });
     return;
   }
-  const rotated = bounds([...selection].map((index) => mapPath(placed[index], rotate)));
+  const rotated = bounds([...selection].map((index) => mapPath(placed[index], rotate)), { preferContours: true });
   editSelection((path) => ({ ...translatePath(mapPath(path, rotate), minX - rotated.minX, minY - rotated.minY),
     partAngle: normalizeAngle((path.partAngle ?? 0) + delta) }), "поворот");
 }
@@ -2658,7 +2663,7 @@ function positionPartLabel({ node, units, halfWidth }, point) {
 }
 
 function updateSelection(revealLegend = false) {
-  selectedBounds = bounds([...selection].map((index) => placed[index]));
+  selectedBounds = bounds([...selection].map((index) => placed[index]), { preferContours: true });
   const allExcluded = selection.size > 0 && [...selection].every((index) => excluded.has(index));
   const exclude = $("exclude-button");
   exclude.textContent = allExcluded ? "Вернуть" : "Исключить";
@@ -3977,6 +3982,14 @@ function renderControls() {
   updateControl(connectButton, "disabled", companionConnecting || locked);
   updateText(connectButton, useLocalPanel ? "Открыть панель станка"
     : companionConnecting ? "Подключаем…" : "Подключить помощник");
+  const compensation = $("sp4-compensation");
+  const offset = machine.sp4LeftCompensationMm;
+  const activeOffset = !demoMode && (!centralMode || companionConnected) && machine.directUpload === true
+    && Number.isFinite(offset) && offset !== 0;
+  updateControl(compensation, "hidden", !activeOffset);
+  if (activeOffset) {
+    updateText(compensation, `Компенсация SP4 · ${formatFeedDistance.format(Math.abs(offset))} мм ${offset > 0 ? "влево" : "вправо"} по ходу реза`);
+  }
   renderLayoutStatistics();
   if (importing) {
     closePartMenu();
@@ -5322,6 +5335,7 @@ $("measurement-close").addEventListener("click", () => {
   svg.focus({ preventScroll: true });
 });
 $("measurement-clear-all").addEventListener("click", removeAllMeasurements);
+$("measure-notches").addEventListener("change", updateMeasurementPreview);
 $("measurement-list").addEventListener("click", (event) => {
   const button = event.target.closest("[data-remove-measurement]");
   if (button) removeMeasurement(button);
@@ -5776,7 +5790,8 @@ function fragmentedPartAt([x, y]) {
     if (candidate >= area || candidate <= 0) continue;
     let inside = false;
     for (const member of part.indices) {
-      const { points, closed } = placed[member];
+      const { points, closed, notch } = placed[member];
+      if (notch) continue;
       for (let i = closed ? 0 : 1; i < points.length; i++) {
         const [ax, ay] = points.at(i - 1);
         const [bx, by] = points[i];

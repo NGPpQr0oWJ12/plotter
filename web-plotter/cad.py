@@ -31,6 +31,7 @@ LOOP_ENDPOINT_TOLERANCE_MM = 0.001
 MANUAL_CLOSURE_TOLERANCE_MM = 0.02
 PLANAR_EPSILON_MM = 0.001
 VECTOR_TYPES = {"LINE", "ARC", "CIRCLE", "ELLIPSE", "LWPOLYLINE", "POLYLINE", "SPLINE"}
+NOTCH_LAYER_WORDS = {"notch", "notches", "насечка", "насечки", "надсечка", "надсечки"}
 
 
 class CadImportError(ValueError):
@@ -44,6 +45,12 @@ class ContourRepair:
     excluded: list
     closed_count: int = 0
     small_gap_count: int = 0
+
+
+def has_notch_role(path):
+    if "notch" in path:
+        return path["notch"]
+    return path.get("layer", "0").strip().casefold() in NOTCH_LAYER_WORDS
 
 
 def _has_enclosed_area(points):
@@ -150,7 +157,7 @@ def repair_closed_contours(paths, excluded=(), *, bridge_small_gaps=False):
     closed_count = 0
     prepared = list(paths)
     for index, path in enumerate(paths):
-        if index in excluded_set or path.get("closed", False):
+        if index in excluded_set or path.get("closed", False) or has_notch_role(path):
             continue
         points = path["points"]
         gap = math.dist(points[0], points[-1])
@@ -380,6 +387,12 @@ class _DrawingGeometry:
                 points.append(xy)
 
         closed = len(points) > 2 and math.dist(points[0], points[-1]) <= POINT_EPSILON_MM
+        if closed and layer.strip().casefold() in NOTCH_LAYER_WORDS:
+            # An open notch can retrace its stroke to the starting point.
+            if entity_type in ("LWPOLYLINE", "POLYLINE"):
+                closed = entity.is_closed
+            elif entity_type == "SPLINE":
+                closed = entity.closed
         if closed:
             points.pop()
         if len(points) < (3 if closed else 2):

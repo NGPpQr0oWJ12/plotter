@@ -8,7 +8,7 @@ from random import Random
 
 from ezdxf.math.triangulation import mapbox_earcut_2d
 
-from cad import MAX_ABS_COORDINATE_MM, MAX_ENTITIES, MAX_POINTS, repair_closed_contours
+from cad import MAX_ABS_COORDINATE_MM, MAX_ENTITIES, MAX_POINTS, has_notch_role, repair_closed_contours
 from contour_packing import MAX_PARTS as MAX_CONTOUR_PARTS, ROUNDING_ALLOWANCE_MM, compact_contour_layout
 from cut_plan import roll_page_boundaries
 from machine import PlotterError, number
@@ -22,7 +22,6 @@ JOINT_GRID_MM = 0.0001
 MAX_NOTCH_LENGTH_MM = 10.0
 NOTCH_EDGE_TOLERANCE_MM = 0.25
 NOTCH_EXTENSION_MM = 0.75
-NOTCH_LAYER_WORDS = {"notch", "notches", "насечка", "насечки", "надсечка", "надсечки"}
 MAX_GEOMETRY_TESTS = 8_000_000
 SEARCH_BINS = 12
 SEARCH_RECTS = 96
@@ -144,7 +143,7 @@ def _paths(value):
         vertices = tuple((float(x), float(y)) for x, y in points)
         if len(set(vertices)) < (3 if closed else 2):
             raise PlotterError(f"Контур {index}: недостаточно различных точек.")
-        notch = not closed and path.get("notch", layer.strip().casefold() in NOTCH_LAYER_WORDS)
+        notch = not closed and has_notch_role(path)
         try:
             labels = part_path_labels(path)
         except ValueError as error:
@@ -434,12 +433,10 @@ def _notch_indices(paths, *, new_outlines=()):
     for member, path in enumerate(paths):
         if path.get("closed"):
             continue
-        if path.get("notch"):
+        if has_notch_role(path):
             marked.add(member)
         elif "notch" not in path or new_outlines:
-            if "notch" not in path and path.get("layer", "0").strip().casefold() in NOTCH_LAYER_WORDS:
-                marked.add(member)
-            elif sum(dist(a, b) for a, b in zip(path["points"], path["points"][1:])) <= (
+            if sum(dist(a, b) for a, b in zip(path["points"], path["points"][1:])) <= (
                 MAX_NOTCH_LENGTH_MM + GEOMETRY_EPSILON
             ):
                 candidates.append(member)
@@ -659,7 +656,7 @@ def _concave_footprint(part, paths, hull, budget):
     if len(hull) < 3 or sum(len(path.points) for path in members) > MAX_CONTOUR_POINTS:
         return None
     origin_x, origin_y = part.box.min_x, part.box.min_y
-    geometry = [{"layer": path.layer, "closed": path.closed,
+    geometry = [{"layer": path.layer, "closed": path.closed, "notch": path.notch,
                  "points": [(x - origin_x, y - origin_y) for x, y in path.points]} for path in members]
     repaired = repair_closed_contours(geometry)
     outlines = [path["points"] for path in repaired.paths if path["closed"]]
