@@ -81,6 +81,18 @@ def _leftmost_x(obstacles, y):
     return x
 
 
+def contour_edge_work(footprints):
+    """Estimate obstacle edges for one fixed footprint per part."""
+    work = components = edges = 0
+    for footprint in footprints:
+        count = len(footprint)
+        footprint_edges = sum(map(len, footprint))
+        work += components * (footprint_edges + 8 * count) + edges * count
+        components += count
+        edges += footprint_edges
+    return work
+
+
 def compact_contour_layout(positions, footprints, usable_y, gap, *, allow_equal=False,
                            order=None, variants=None, prefer_larger_angle=False):
     """Return a candidate with at most the original roll length.
@@ -90,17 +102,15 @@ def compact_contour_layout(positions, footprints, usable_y, gap, *, allow_equal=
     """
     if not 2 <= len(positions) <= MAX_PARTS:
         return None
-    original = order is None and variants is None
+    fixed_angles = variants is None
     if order is None:
         order = sorted(positions, key=lambda index: (*positions[index][:2], index))
     if variants is None:
         variants = {index: (position[2:],) for index, position in positions.items()}
     shapes = {(index, angle): footprints(index, angle) for index, options in variants.items()
               for angle, _, _ in options}
-    if original:
-        component_count = sum(map(len, shapes.values()))
-        edge_work = sum((component_count - len(shape)) * sum(len(polygon) + 4 for polygon in shape)
-                        for shape in shapes.values())
+    if fixed_angles:
+        edge_work = contour_edge_work(shapes.values())
     else:
         edge_work = 0
         fixed_components = fixed_edges = 0
