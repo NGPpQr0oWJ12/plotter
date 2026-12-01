@@ -10,7 +10,7 @@ import re
 from shapely import LineString, Polygon, STRtree, box, get_parts
 from shapely.errors import GEOSException
 
-from knife_compensation import compensate_closed_paths, validate_perimeter_directions
+from knife_compensation import compensate_closed_paths, validate_perimeter_directions, validate_sp4_compensation
 from machine import (FEED_SPEED, MAX_PATHS, MAX_POINTS, MIN_WASTE_TRIM_Y_MM, PlotterError,
                      build_plan, cut_route, number)
 from route_optimizer import optimize_page_route
@@ -25,7 +25,42 @@ MAX_UNSPLIT_MARK_MM = 10
 XIAO_GRID_MM = 0.001
 TRIM_CLEARANCE_MM = XIAO_GRID_MM + EPSILON_MM
 DEFAULT_WASTE_MARGIN_MM = 10
-MAX_WASTE_TRIM_Y_MM = 1420.0
+MAX_WASTE_TRIM_Y_MM = 1480.0
+
+
+def validate_skip_trim_passes(value):
+    if (not isinstance(value, list) or len(value) > MAX_ROLL_PAGES
+            or any(type(page) is not int or not 1 <= page <= MAX_ROLL_PAGES for page in value)):
+        raise PlotterError("Укажите допустимые номера проходов без поперечного реза.")
+    return sorted(set(value))
+
+
+def validate_waste_trim_enabled(value):
+    if type(value) is not bool:
+        raise PlotterError("Укажите, нужен ли поперечный рез на всех проходах.")
+    return value
+
+
+def validate_waste_trim_range(value):
+    if not isinstance(value, dict):
+        raise PlotterError("Укажите начало и конец поперечного реза по Y.")
+    low = number(value.get("minY"), "Начало поперечного реза по Y, мм", -MAX_COORDINATE_MM, MAX_COORDINATE_MM)
+    high = number(value.get("maxY"), "Конец поперечного реза по Y, мм", -MAX_COORDINATE_MM, MAX_COORDINATE_MM)
+    if low >= high:
+        raise PlotterError("Начало поперечного реза по Y должно быть меньше конца.")
+    return {"minY": low, "maxY": high}
+
+
+def validate_pass_trim_ranges(value):
+    if not isinstance(value, list) or len(value) > MAX_ROLL_PAGES:
+        raise PlotterError("Укажите диапазоны поперечного реза списком проходов.")
+    ranges = {}
+    for item in value:
+        page = item.get("pass") if isinstance(item, dict) else None
+        if type(page) is not int or not 1 <= page <= MAX_ROLL_PAGES or page in ranges:
+            raise PlotterError("Укажите разные допустимые номера проходов для диапазонов поперечного реза.")
+        ranges[page] = {"pass": page, **validate_waste_trim_range(item)}
+    return [ranges[page] for page in sorted(ranges)]
 
 
 def section_local_limit(width, page_add):
@@ -75,7 +110,7 @@ def _drawing_extents(job):
     return extents
 
 
-def roll_page_boundaries(extents, last_x, usable, part_groups=(), *, closed_paths=None):
+def roll_page_boundaries(extents, last_x, usable, part_groups=(), *, closed_paths=None, next_pass_margin_mm=0):
     """Pick feed boundaries, keeping short numbered parts on a single section."""
     groups = []
     long_members = set()
@@ -89,7 +124,7 @@ def roll_page_boundaries(extents, last_x, usable, part_groups=(), *, closed_path
 
     protected = [(low, high, (index,)) for index, (low, _, high, _) in enumerate(extents)
                  if 0 < high - low <= usable + EPSILON_MM]
-    cuts, issues = _page_boundaries([*protected, *groups], last_x, usable)
+    cuts, issues = _page_boundaries([*protected, *groups], last_x, usable, next_pass_margin_mm)
     if issues and long_members and closed_paths is not None:
         # An overlength part needs a seam. Its open lines may continue across the
         # same seam if they would otherwise obstruct a whole short part or hole.
@@ -97,11 +132,11 @@ def roll_page_boundaries(extents, last_x, usable, part_groups=(), *, closed_path
                     if indices[0] not in long_members or closed_paths[indices[0]]
                     or high - low <= MAX_UNSPLIT_MARK_MM]
         if len(required) < len(protected):
-            return _page_boundaries([*required, *groups], last_x, usable)
+            return _page_boundaries([*required, *groups], last_x, usable, next_pass_margin_mm)
     return cuts, issues
 
 
-def _page_boundaries(protected, last_x, usable):
+def _page_boundaries(protected, last_x, usable, next_pass_margin_mm=0):
     ranges = []
     for low, high, indices in sorted(protected):
         if ranges and low < ranges[-1][1]:
@@ -128,6 +163,12 @@ def _page_boundaries(protected, last_x, usable):
                                "Передвиньте выделенные контуры или оставьте запас между ними.",
                     "indices": sorted(indices),
                 }]
+        if next_pass_margin_mm > 0 and 0 < obstruction < len(ranges):
+            next_low, next_high, _ = ranges[obstruction]
+            edge = _inward_trim_coordinate(next_low - next_pass_margin_mm, upward=False)
+            if (ranges[obstruction - 1][1] + TRIM_CLEARANCE_MM <= edge < limit
+                    and edge > start + EPSILON_MM and next_high - edge <= usable + EPSILON_MM):
+                limit = edge
         cuts.append(limit)
         start = limit
     return cuts, []
@@ -261,15 +302,16 @@ def _ambiguous_trim_groups(shapes, contours, outlines, part_numbers, notch_flags
 
 
 def _trim_blocked_bands(shapes, tree, contours, outlines, markers, uncertain, page,
-                        boundary, machine_x, local_limit, trim_start, trim_end, final, knife_compensation_mm=0):
+                        trim_x, machine_x, local_limit, trim_start, trim_end, final, knife_compensation_mm=0):
     start = page["startX"]
+    split_x = trim_x if final else page["endX"]
     effective_x = start + machine_x - COORDINATE_OFFSET_MM
     # Waste cuts are open strokes. Protect the design on both sides of their
     # command line when the blade has a measured lateral displacement.
     rounding = XIAO_GRID_MM / 2 + EPSILON_MM + abs(knife_compensation_mm)
-    # Protect the intended footprint and any part of it that can reach the line
-    # when a source X is rounded on either side of the feed boundary.
-    min_x, max_x = min(boundary, effective_x - rounding), max(boundary, effective_x + rounding)
+    # Protect the intended footprint and any part of it that can reach the trim
+    # after Xiao rounds coordinates relative to the feed boundary.
+    min_x, max_x = min(trim_x, effective_x - rounding), max(trim_x, effective_x + rounding)
     blocked = []
     for part_number, (x0, y0, x1, y1) in uncertain.items():
         if x0 <= max_x and x1 >= min_x:
@@ -279,9 +321,9 @@ def _trim_blocked_bands(shapes, tree, contours, outlines, markers, uncertain, pa
     ambiguous = bool(blocked)
     low_y, high_y = trim_start - TRIM_CLEARANCE_MM, trim_end + TRIM_CLEARANCE_MM
     strip = box(min_x, low_y, max_x, high_y)
-    raw_line = LineString([(boundary, low_y), (boundary, high_y)])
+    raw_line = LineString([(trim_x, low_y), (trim_x, high_y)])
     rounded_line = LineString([(machine_x, low_y), (machine_x, high_y)])
-    contacts = _trim_contact_vertices(page, boundary)
+    contacts = _trim_contact_vertices(page, trim_x)
     for index in tree.query(strip):
         shape, contour = shapes[index], contours[index]
         if markers[index]:
@@ -298,7 +340,7 @@ def _trim_blocked_bands(shapes, tree, contours, outlines, markers, uncertain, pa
         raw_bands = _intersection_bands(shape, strip)
         rounded_bands = []
         for next_pass in ((False,) if final else (False, True)):
-            ring = _encoded_trim_ring(contour, boundary, start, local_limit, next_pass=next_pass)
+            ring = _encoded_trim_ring(contour, split_x, start, local_limit, next_pass=next_pass)
             if not ring.is_valid or ring.area == 0:
                 return None, ambiguous
             rounded_bands.extend(_intersection_bands(ring, rounded_line))
@@ -324,42 +366,109 @@ def _trim_free_bands(blocked, start, end):
         yield start, end
 
 
-def _inward_trim_y(y, *, upward):
-    encoded_y = float(xiao_coordinates(0, y)[1]) - COORDINATE_OFFSET_MM
-    if upward and encoded_y < y - EPSILON_MM:
-        return round(encoded_y + XIAO_GRID_MM, 3)
-    if not upward and encoded_y > y + EPSILON_MM:
-        return round(encoded_y - XIAO_GRID_MM, 3)
-    return y
+def _inward_trim_coordinate(value, *, upward):
+    encoded = float(xiao_coordinates(value, 0)[0]) - COORDINATE_OFFSET_MM
+    if upward and encoded < value - EPSILON_MM:
+        return round(encoded + XIAO_GRID_MM, 3)
+    if not upward and encoded > value + EPSILON_MM:
+        return round(encoded - XIAO_GRID_MM, 3)
+    return value
+
+
+def _following_outline_starts(pages, shapes, outlines):
+    # Count each outline on the page where it starts, including outlines
+    # that need several passes. The edge is the original design coordinate.
+    starts = []
+    seen = set()
+    for page in pages:
+        nearest = float("inf")
+        for path in page["paths"]:
+            index = path["index"]
+            if outlines[index] and index not in seen:
+                seen.add(index)
+                nearest = min(nearest, shapes[index].bounds[0])
+        starts.append(nearest)
+
+    nearest = float("inf")
+    for page_index in range(len(pages) - 1, -1, -1):
+        starts[page_index], nearest = nearest, min(nearest, starts[page_index])
+    return starts
+
+
+def _invalid_trim_range(result, page, requested, message):
+    trim = page["wasteTrim"]
+    trim.update(range=None, requestedRange=requested)
+    trim["issues"].append(message)
+    if trim["enabled"]:
+        result["issues"].append({"message": f"Проход {page['number']}. {message}", "indices": [],
+                                 "pass": page["number"], "code": "invalid_pass_trim_range"})
+
+
+def _configure_waste_trim(result, job, height, extended, skipped, ranges):
+    common_range = result["wasteTrimRange"]
+    requested_ranges = {item["pass"]: {"minY": item["minY"], "maxY": item["maxY"]} for item in ranges}
+    fabric = default = limits = None
+    if "materialWidthMm" in job:
+        fabric = number(job["materialWidthMm"], "Ширина полотна, мм", 1, max(height, 1_000_000))
+        field_end = _inward_trim_coordinate(height - COORDINATE_OFFSET_MM, upward=False)
+        limits = {"minY": MIN_WASTE_TRIM_Y_MM if extended else 0.0,
+                  "maxY": field_end if extended else min(fabric, field_end)}
+        fabric_end = _inward_trim_coordinate(fabric, upward=False)
+        if fabric_end <= height and float(xiao_coordinates(0, fabric_end)[1]) <= height:
+            default = {"minY": 0.0, "maxY": fabric_end}
+            if (extended and fabric <= MAX_WASTE_TRIM_Y_MM
+                    and float(xiao_coordinates(0, MAX_WASTE_TRIM_Y_MM)[1]) <= height):
+                default = {"minY": MIN_WASTE_TRIM_Y_MM, "maxY": MAX_WASTE_TRIM_Y_MM}
+
+    for page in result["pages"]:
+        enabled = page["number"] not in skipped
+        trim = page["wasteTrim"] = {"enabled": enabled, "paths": [], "issues": [],
+                                   "defaultRange": default, "range": default, "limits": limits}
+        requested = common_range if common_range is not None else requested_ranges.get(page["number"])
+        if requested is None:
+            if enabled and default is None:
+                trim["issues"].append("Укажите ширину полотна для отреза отходов." if fabric is None else
+                                      "Отрез через всю ширину полотна выходит за рабочее поле по Y.")
+            continue
+        if limits is None:
+            _invalid_trim_range(result, page, requested, "Укажите ширину полотна для настройки поперечного реза.")
+            continue
+        low, high = requested["minY"], requested["maxY"]
+        if low < limits["minY"] or high > limits["maxY"]:
+            _invalid_trim_range(result, page, requested, f"Укажите диапазон поперечного реза в пределах "
+                                f"от {limits['minY']:g} до {limits['maxY']:g} мм по Y.")
+            continue
+        start = _inward_trim_coordinate(low, upward=True)
+        end = _inward_trim_coordinate(high, upward=False)
+        if end - start <= EPSILON_MM or xiao_coordinates(0, start)[1] == xiao_coordinates(0, end)[1]:
+            _invalid_trim_range(result, page, requested,
+                                "Увеличьте диапазон поперечного реза. После округления Xiao нужны две разные точки.")
+            continue
+        trim["range"] = requested
+    result["wasteTrimEnabled"] = any(page["wasteTrim"]["enabled"] for page in result["pages"])
+    return fabric
 
 
 def _plan_waste_trim(result, plan, job, width, height, page_add, part_numbers, notch_flags, *,
-                     extended_waste_trim, knife_compensation_mm=0):
+                     extended_waste_trim, skip_trim_passes, pass_trim_ranges, knife_compensation_mm=0):
     pages = result["pages"]
-    for page in pages:
-        page["wasteTrim"] = {"paths": [], "issues": []}
+    fabric = _configure_waste_trim(result, job, height, extended_waste_trim, skip_trim_passes, pass_trim_ranges)
+
+    def active(page):
+        trim = page["wasteTrim"]
+        return trim["enabled"] and trim["range"] is not None
 
     def skip_all(message):
         for page in pages:
-            page["wasteTrim"]["issues"].append(message)
+            if active(page):
+                page["wasteTrim"]["issues"].append(message)
 
-    if "materialWidthMm" not in job:
-        skip_all("Укажите ширину полотна для отреза отходов.")
+    if not any(map(active, pages)):
         return
-    fabric = number(job["materialWidthMm"], "Ширина полотна, мм", 1, max(height, 1_000_000))
-    margin = number(job.get("materialMarginMm", 0), "Отступ от края, мм", 0, 100) or DEFAULT_WASTE_MARGIN_MM
-    fabric_end = _inward_trim_y(fabric, upward=False)
-    encoded_end = float(xiao_coordinates(0, fabric_end)[1])
-    if fabric_end > height or encoded_end > height:
-        skip_all("Отрез через всю ширину полотна выходит за рабочее поле по Y.")
-        return
+    margin = number(job.get("materialMarginMm", DEFAULT_WASTE_MARGIN_MM), "Отступ от края, мм", 0, 100)
     if plan.bounds["maxY"] > fabric + EPSILON_MM:
         skip_all("Контуры выходят за указанную ширину полотна. Отрез отходов пропущен.")
         return
-    trim_start, trim_end = 0.0, fabric_end
-    if (extended_waste_trim and fabric <= MAX_WASTE_TRIM_Y_MM
-            and float(xiao_coordinates(0, MAX_WASTE_TRIM_Y_MM)[1]) <= height):
-        trim_start, trim_end = MIN_WASTE_TRIM_Y_MM, MAX_WASTE_TRIM_Y_MM
 
     contours = plan.contours
     shapes = [Polygon(contour.points) if contour.closed else LineString(contour.points) for contour in contours]
@@ -371,13 +480,32 @@ def _plan_waste_trim(result, plan, job, width, height, page_add, part_numbers, n
     markers, uncertain = _ambiguous_trim_groups(shapes, contours, outlines, part_numbers, notch_flags)
     local_limit = section_local_limit(width, page_add)
     points_total = sum(len(path["points"]) + path["closed"] for page in pages for path in page["paths"])
-    for page in pages:
+    trim_safety = abs(knife_compensation_mm) + XIAO_GRID_MM / 2 + EPSILON_MM
+    clearance = margin + trim_safety
+    for page, following_start in zip(pages, _following_outline_starts(pages, shapes, outlines)):
+        if not active(page):
+            continue
         trim = page["wasteTrim"]
+        trim_start, trim_end = trim["range"]["minY"], trim["range"]["maxY"]
         final = page is pages[-1]
-        x = max(plan.bounds["maxX"], result["bounds"]["maxX"]) + margin if final else page["endX"]
+        if final:
+            x = max(plan.bounds["maxX"], result["bounds"]["maxX"]) + max(margin, trim_safety + XIAO_GRID_MM)
+        else:
+            x = page["endX"]
+            if following_start - clearance < x:
+                start = page["startX"]
+                x = start + _inward_trim_coordinate(following_start - clearance - start, upward=False)
         local_x = section_local_x(x, page["startX"], local_limit)
+        if local_x < 0:
+            trim["issues"].append("На проходе не хватает места для отступа перед следующими деталями.")
+            continue
+        if (not final and x < page["endX"] - TRIM_CLEARANCE_MM
+                and any(path["closed"] and outlines[path["index"]]
+                        and shapes[path["index"]].bounds[2] >= x - TRIM_CLEARANCE_MM for path in page["paths"])):
+            trim["issues"].append("Между деталями двух проходов не хватает места для поперечного реза с заданным отступом.")
+            continue
         encoded_x = float(xiao_coordinates(local_x, 0)[0])
-        if (not 0 <= local_x <= local_limit or local_x > result["passLimitMm"] + EPSILON_MM
+        if (local_x > local_limit or local_x > result["passLimitMm"] + EPSILON_MM
                 or encoded_x > width or encoded_x - COORDINATE_OFFSET_MM > result["passLimitMm"] + EPSILON_MM):
             trim["issues"].append("Отрез отходов выходит за рабочую длину прохода по X.")
             continue
@@ -395,7 +523,8 @@ def _plan_waste_trim(result, plan, job, width, height, page_add, part_numbers, n
             continue
         paths = []
         for low, high in _trim_free_bands(blocked, trim_start, trim_end):
-            low, high = _inward_trim_y(low, upward=True), _inward_trim_y(high, upward=False)
+            low, high = (_inward_trim_coordinate(low, upward=True),
+                         _inward_trim_coordinate(high, upward=False))
             if high - low > EPSILON_MM and xiao_coordinates(local_x, low) != xiao_coordinates(local_x, high):
                 paths.append({"points": [[x, low], [x, high]], "closed": False,
                               "operation": "wasteTrim", "layer": "waste-trim"})
@@ -467,7 +596,7 @@ def _calculate_totals(result, plan, job, height):
 
 
 def prepare_cut_plan(job, width, height, page_add_mm, *, roll_pass_length_mm=None, extended_waste_trim=False,
-                     knife_compensation_mm=0, require_consistent_perimeters=False):
+                     knife_compensation_mm=0, sp4_compensation=None, require_consistent_perimeters=False):
     """Return ordered contours in global mm, page boundaries and model timing.
 
     Roll pages describe a preview, not a verified hardware transfer sequence.
@@ -485,23 +614,36 @@ def prepare_cut_plan(job, width, height, page_add_mm, *, roll_pass_length_mm=Non
     usable = min(usable, pass_limit)
 
     extents = _drawing_extents(job)
+    if "wasteTrimEnabled" in job:
+        waste_trim_enabled = validate_waste_trim_enabled(job["wasteTrimEnabled"])
+        skip_trim_passes = set() if waste_trim_enabled else range(1, MAX_ROLL_PAGES + 1)
+    else:
+        waste_trim_enabled = True
+        skip_trim_passes = set(validate_skip_trim_passes(job.get("skipTrimPasses", [])))
+    common_trim_range = validate_waste_trim_range(job["wasteTrimRange"]) if "wasteTrimRange" in job else None
+    pass_trim_ranges = validate_pass_trim_ranges(job.get("passTrimRanges", [])) if common_trim_range is None else []
+    sp4_compensation = validate_sp4_compensation(sp4_compensation)
+    compensate = any(sp4_compensation.values()) if sp4_compensation is not None else bool(knife_compensation_mm)
+    next_pass_margin_mm = number(job.get("materialMarginMm", 0), "Отступ от края, мм", 0, 100)
     bounds = {"minX": min(box[0] for box in extents), "minY": min(box[1] for box in extents),
               "maxX": max(box[2] for box in extents), "maxY": max(box[3] for box in extents)}
     result = {"mode": "single" if bounds["maxX"] <= pass_limit + EPSILON_MM else "roll", "pages": [],
-              "bounds": bounds, "issues": [], "seams": [], "passLimitMm": usable}
+              "bounds": bounds, "issues": [], "seams": [], "passLimitMm": usable,
+              "wasteTrimEnabled": waste_trim_enabled, "wasteTrimRange": common_trim_range}
     tool_job = job
     tool_limits = extents
-    if require_consistent_perimeters or knife_compensation_mm:
+    if require_consistent_perimeters or compensate:
         try:
             validate_perimeter_directions(job["paths"])
-            if knife_compensation_mm:
-                tool_job = {**job, "paths": compensate_closed_paths(job["paths"], knife_compensation_mm)}
+            if compensate:
+                tool_job = {**job, "paths": compensate_closed_paths(job["paths"], knife_compensation_mm,
+                                                                    sp4_compensation=sp4_compensation)}
                 tool_extents = _drawing_extents(tool_job)
         except PlotterError as error:
             match = re.search(r"Контур (\d+)", str(error))
             result["issues"].append({"message": str(error), "indices": [int(match[1]) - 1] if match else []})
             return result
-    if knife_compensation_mm:
+    if compensate:
         # Validate the finished piece and the commanded carriage positions.
         tool_limits = [(min(a[0], b[0]), min(a[1], b[1]), max(a[2], b[2]), max(a[3], b[3]))
                        for a, b in zip(extents, tool_extents)]
@@ -526,8 +668,10 @@ def prepare_cut_plan(job, width, height, page_add_mm, *, roll_pass_length_mm=Non
     # The planner needs stable source indices until after roll paths are split into sections.
     design_plan = build_plan({**job, "optimize": False}, max(width, bounds["maxX"]), height)
     plan = design_plan
-    if knife_compensation_mm:
+    if compensate:
         plan = build_plan({**tool_job, "optimize": False}, max(width, max_x), height)
+    compensation_clearance = (max(map(abs, sp4_compensation.values())) if sp4_compensation is not None
+                              else abs(knife_compensation_mm))
     if plan.repeats != 1 or plan.feed != 0:
         raise PlotterError("Повторы и фиксированная протяжка недоступны. Протяжка рассчитывается по границам проходов.")
     result["bounds"] = plan.bounds
@@ -543,7 +687,8 @@ def prepare_cut_plan(job, width, height, page_add_mm, *, roll_pass_length_mm=Non
             if part_number is not None:
                 groups.setdefault(part_number, []).append(index)
         cuts, issues = roll_page_boundaries(extents, last_x, usable, groups.values(),
-                                           closed_paths=[contour.closed for contour in plan.contours])
+                                           closed_paths=[contour.closed for contour in plan.contours],
+                                           next_pass_margin_mm=next_pass_margin_mm)
         # A layout inside nominal X can still need a feed because of the Xiao allowance.
         # Require a cut on the first section before switching such a layout to roll mode.
         if cuts and plan.bounds["minX"] < cuts[0]:
@@ -567,7 +712,9 @@ def prepare_cut_plan(job, width, height, page_add_mm, *, roll_pass_length_mm=Non
         page["paths"] = [_path(index, contour.layer, contour.points, contour.closed) for index, contour in indexed]
         result["pages"] = [page]
         _plan_waste_trim(result, design_plan, job, width, height, page_add, part_numbers, notch_flags,
-                         extended_waste_trim=extended_waste_trim, knife_compensation_mm=knife_compensation_mm)
+                         extended_waste_trim=extended_waste_trim, skip_trim_passes=skip_trim_passes,
+                         pass_trim_ranges=pass_trim_ranges,
+                         knife_compensation_mm=compensation_clearance)
         _prepare_route(result, design_plan, part_numbers, optimize, notch_flags)
         _calculate_totals(result, design_plan, job, height)
         return result
@@ -614,7 +761,9 @@ def prepare_cut_plan(job, width, height, page_add_mm, *, roll_pass_length_mm=Non
         result["seams"].extend({"x": x, "y": y, "index": index} for x, y in seams)
     result["pages"] = pages
     _plan_waste_trim(result, design_plan, job, width, height, page_add, part_numbers, notch_flags,
-                     extended_waste_trim=extended_waste_trim, knife_compensation_mm=knife_compensation_mm)
+                     extended_waste_trim=extended_waste_trim, skip_trim_passes=skip_trim_passes,
+                     pass_trim_ranges=pass_trim_ranges,
+                     knife_compensation_mm=compensation_clearance)
     _prepare_route(result, design_plan, part_numbers, optimize, notch_flags)
     _calculate_totals(result, design_plan, job, height)
     return result

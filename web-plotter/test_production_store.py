@@ -1278,6 +1278,81 @@ class ProductionTests(unittest.TestCase):
         with self.assertRaises(WorkspaceConflict):
             self.store.save_workspace({"cutId": first, **existing}, "design", verify_arrangement)
 
+    def test_kit_composition_rebuilds_pending_drafts_and_preserves_sent_snapshots(self):
+        store = self.store
+        first = self.add_cut("Ткань")
+        second = self.add_cut("Подкладка")
+        extra = store.save_cut({"orderId": self.order["id"], "orderRevision": self.order["revision"],
+                                "name": "Отдельная деталь", "members": [self.member(self.part)]})
+        independent = extra["cutId"]
+        for cut_id in (first, second):
+            self.arrange(cut_id)
+        baseline = store.orders(self.order["id"])
+        existing = store.workspace(first, "design")
+        untouched = store.workspace(independent, "design")
+
+        issued = store.save_order({"number": "260551"})
+        issued = store.save_cut({"orderId": issued["id"], "orderRevision": issued["revision"],
+                                 "name": "Ткань", "widthMm": 1500, "members": [self.member(self.kit)]})
+        sent_cut = issued["cutId"]
+        self.arrange(sent_cut)
+        issued = store.publish_order(issued, verify_arrangement)
+        snapshot = store.workspace(sent_cut, "operator")
+
+        kit = store.save_registry({**self.kit, "name": "Комплект сидений"})
+        self.assertEqual(store.orders(self.order["id"]), baseline)
+        side = store.save_registry({"kind": "part", "name": "Боковина", "entities": self.part["entities"]})
+
+        with self.assertRaises(ValueError):
+            store.save_registry({**kit, "members": [self.member(side, 50_000)]})
+        self.assertEqual(store.registry(kit["id"])["revision"], kit["revision"])
+        self.assertEqual(store.workspace(first, "design"), existing)
+
+        kit = store.save_registry({**kit, "members": [self.member(self.part), self.member(side, 2)]})
+        updated = store.orders(self.order["id"])
+        self.assertEqual(updated["revision"], baseline["revision"] + 1)
+        self.assertEqual(updated["cuts"][-1], baseline["cuts"][-1])
+        self.assertEqual(store.workspace(independent, "design"), untouched)
+        for old, cut in zip(baseline["cuts"][:2], updated["cuts"][:2], strict=True):
+            self.assertEqual((cut["name"], cut["members"], cut["widthMm"]),
+                             (old["name"], old["members"], old["widthMm"]))
+            self.assertEqual((cut["revision"], cut["partCount"], cut["prepared"], cut["released"]),
+                             (old["revision"] + 1, 6, False, False))
+            paths = store.workspace(cut["id"], "design")["workspace"]["paths"]
+            self.assertEqual([path["partName"] for path in paths], [self.part["name"]] * 2 + [side["name"]] * 4)
+
+        with self.assertRaises(WorkspaceConflict):
+            store.save_workspace({"cutId": first, **existing}, "design", verify_arrangement)
+        with self.assertRaises(WorkspaceConflict):
+            store.save_order(baseline)
+        self.assertEqual(store.orders(issued["id"]), issued)
+        self.assertEqual(store.workspace(sent_cut, "operator"), snapshot)
+
+        reopened = store.reopen_order(issued)
+        self.assertEqual(store.workspace(sent_cut, "design")["workspace"], snapshot["workspace"])
+        store.save_registry({**kit, "members": [self.member(side)]})
+        reopened = store.orders(reopened["id"])
+        cut, = reopened["cuts"]
+        self.assertEqual((cut["partCount"], cut["prepared"], cut["released"]), (1, False, False))
+        path, = store.workspace(sent_cut, "design")["workspace"]["paths"]
+        self.assertEqual(path["partName"], side["name"])
+
+    def test_empty_kit_clears_draft_geometry_and_blocks_publication_without_width(self):
+        store = self.store
+        order = store.save_cut({"orderId": self.order["id"], "orderRevision": self.order["revision"],
+                                "name": "Без ширины", "members": [self.member(self.kit)]})
+        cut_id = order["cutId"]
+        kit = store.save_registry({**self.kit, "members": []})
+        updated = store.orders(order["id"])
+        cut, = updated["cuts"]
+        self.assertEqual((cut["id"], cut["partCount"], cut["prepared"]), (cut_id, 0, False))
+        self.assertEqual(store.workspace(cut_id, "design")["workspace"]["paths"], [])
+        with self.assertRaisesRegex(ValueError, "нет доступных деталей"):
+            store.publish_order(updated, verify_arrangement)
+
+        store.save_registry({**kit, "members": [self.member(self.part)]})
+        self.assertEqual(store.orders(order["id"])["cuts"][0]["partCount"], 2)
+
     def test_old_order_metadata_defaults_and_validates_dates(self):
         order_id = self.order["id"]
         self.assertRegex(self.order["placedOn"], r"^[0-9]{4}-[0-9]{2}-[0-9]{2}$")
@@ -1405,6 +1480,75 @@ class ProductionTests(unittest.TestCase):
                     "name": "Изделие.png", "contentType": content_type, "data": encoded,
                 }})
         self.assertEqual(self.store.orders(self.order["id"]), self.order)
+
+    def test_reopen_published_cut_preserves_design_and_invalidates_old_workspaces(self):
+        store = self.store
+        target, active, done = (self.add_cut(name) for name in ("Ткань", "Подкладка", "Карман"))
+        for cut_id in (target, active, done):
+            self.arrange(cut_id)
+        order = store.publish_order(self.order, verify_arrangement)
+        design = store.workspace(target, "preview")
+        original_demo = store.workspace(target, "demo")
+        saved_demo = store.save_workspace({"cutId": target, **original_demo}, "demo", verify_arrangement)
+        store.progress(active, "start", "operator")
+        completed = store.progress(done, "start", "operator")
+        store.progress(done, "finish", "operator", completed["revision"])
+        before = store.orders(order["id"])
+        active_layout = store.workspace(active, "operator")
+
+        request = {"id": target, "orderId": order["id"], "orderRevision": order["revision"]}
+        with self.assertRaises(WorkspaceConflict):
+            store.reopen_cut({**request, "orderRevision": order["revision"] - 1})
+        other = store.save_order({"number": "260559"})
+        with self.assertRaisesRegex(ValueError, "другому наряду"):
+            store.reopen_cut({**request, "orderId": other["id"], "orderRevision": other["revision"]})
+        for cut_id in (active, done):
+            with self.assertRaisesRegex(WorkspaceConflict, "не начат"):
+                store.reopen_cut({**request, "id": cut_id})
+
+        reopened = store.reopen_cut(request)
+        first = reopened["cuts"][0]
+        self.assertTrue(reopened["published"])
+        self.assertEqual(reopened["revision"], before["revision"] + 1)
+        self.assertEqual((first["revision"], first["status"], first["released"], first["prepared"], first["widthMm"]),
+                         (before["cuts"][0]["revision"] + 1, "pending", False, True, 1500))
+        self.assertEqual(reopened["cuts"][1:], before["cuts"][1:])
+        self.assertEqual(store.workspace(active, "operator"), active_layout)
+        self.assertEqual(store.workspace(target, "design"), design)
+        self.assertNotIn("operatorRevisionFloor", first)
+        for mode in ("operator", "demo"):
+            with self.assertRaises(WorkspaceConflict):
+                store.progress(target, "start", mode)
+        publish = {**request, "orderRevision": reopened["revision"]}
+        with self.assertRaises(WorkspaceConflict):
+            store.reopen_cut(publish)
+        self.assertTrue(store.publish_cut(publish, verify_arrangement)["cuts"][0]["released"])
+
+        fresh = store.workspace(target, "demo")
+        self.assertEqual(fresh["workspace"], design["workspace"])
+        self.assertGreater(fresh["revision"], saved_demo["revision"])
+        self.assertGreater(fresh["cutRevision"], saved_demo["cutRevision"])
+        for stale in (original_demo, saved_demo):
+            with self.assertRaises(WorkspaceConflict):
+                store.save_workspace({"cutId": target, **stale}, "demo", verify_arrangement)
+
+    def test_reopen_published_cut_clears_width_assigned_only_by_operator(self):
+        store = self.store
+        draft = store.save_order({"number": "260560"})
+        draft = store.save_cut({"orderId": draft["id"], "orderRevision": draft["revision"],
+                                "name": "Ткань", "members": [self.member(self.part)]})
+        cut_id = draft["cutId"]
+        sent = store.publish_order(draft, verify_arrangement)
+        started = store.progress(cut_id, "start", "operator")
+        started["workspace"]["optimization"]["nesting"] = {
+            "widthMm": 700, "gapMm": 3, "marginMm": 0, "rotation": "quarter",
+        }
+        saved = store.save_workspace({"cutId": cut_id, **started}, "operator", verify_arrangement)
+        self.assertEqual(store.release_cut(cut_id, saved["revision"])["widthMm"], 700)
+        reopened = store.reopen_cut({"id": cut_id, "orderId": sent["id"], "orderRevision": sent["revision"]})
+        material, = reopened["cuts"]
+        self.assertEqual((material["widthMm"], material["prepared"], material["released"]), (None, False, False))
+        self.assertNotIn("nesting", store.workspace(cut_id, "design")["workspace"]["optimization"])
 
     def test_published_pending_cut_requires_fresh_publication_while_others_are_active(self):
         first, second, third = self.add_cut("Ткань"), self.add_cut("Подкладка"), self.add_cut("Карман")

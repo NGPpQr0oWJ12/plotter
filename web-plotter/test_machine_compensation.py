@@ -146,6 +146,79 @@ class MachineCompensationTests(unittest.TestCase):
             machine.upload({"planId": plan["planId"], "autoRunOff": True})
         self.controller.upload_job.assert_not_called()
 
+    def test_custom_pair_overrides_profile_in_upload_and_always_exports_nominal_geometry(self):
+        pair = {"clockwiseMm": 0.75, "counterclockwiseMm": -2.25}
+        self.draft["optimization"]["sp4Compensation"] = pair
+        self.workspace.write(1, self.draft)
+        for profile in (0, -3):
+            with self.subTest(profile=profile):
+                machine = self.state(profile)
+                job, filename = machine.current_drawing()
+                plan = machine.cut_plan(job, filename, 0.12)
+                self.assertEqual((plan["sp4CompensationMode"], plan["sp4Compensation"]), ("custom", pair))
+                self.assertTrue(plan["sp4CompensationApplied"] and plan["canUpload"])
+                self.assertAlmostEqual(span(plan["pages"][0]["paths"][0]["points"]), 78.5)
+                machine.upload({"planId": plan["planId"], "autoRunOff": True})
+                sent = self.controller.upload_job.call_args.args[0]
+                self.assertAlmostEqual(span([sent.vertex(i)[0] for i in range(1, 6)]), 78.5)
+                self.assertEqual(self.export(machine, plan["planId"]), job["paths"][0]["points"])
+
+    def test_auto_resolves_profile_for_real_hardware_and_default_for_demo_and_nominal(self):
+        self.draft["optimization"]["sp4Compensation"] = None
+        self.workspace.write(1, self.draft)
+        real = self.state(2.25, companion=True)
+        uncalibrated = self.state(0, companion=True)
+        demo = self.state(4, demo=True)
+        central = self.state(4, central=True)
+        job, filename = real.current_drawing()
+        self.assertIsNone(job["sp4Compensation"])
+        plans = [state.cut_plan(job, filename, page_add) for state, page_add in
+                 ((real, .12), (uncalibrated, .12), (demo, None), (central, None))]
+        for plan, signed, applied, width in zip(plans, (2.25, 1.5, 1.5, 1.5), (True, True, True, False),
+                                               (78.5, 80, 80, 83)):
+            self.assertEqual(plan["sp4CompensationMode"], "auto")
+            self.assertEqual(plan["sp4CompensationApplied"], applied)
+            self.assertEqual(plan["sp4Compensation"], {"clockwiseMm": signed, "counterclockwiseMm": -signed})
+            self.assertEqual(span(plan["pages"][0]["paths"][0]["points"]), width)
+        self.assertNotEqual(plans[0]["planId"], plans[1]["planId"])
+        self.assertEqual(plans[0]["exportPlanId"], plans[1]["exportPlanId"])
+        self.assertEqual(plans[0]["exportPlanId"], plans[-1]["exportPlanId"])
+        self.assertEqual(self.export(central, plans[0]["exportPlanId"], shared_export=True), job["paths"][0]["points"])
+        real.sp4_left_compensation_mm = 1.25
+        with self.assertRaises(RequestError):
+            real.upload({"planId": plans[0]["planId"], "autoRunOff": True})
+        self.controller.upload_job.assert_not_called()
+
+    def test_invalid_custom_compensation_keeps_nominal_pass_for_recovery_and_dxf(self):
+        self.draft["paths"] = [square(20, 30, 8)]
+        self.draft["optimization"]["sp4Compensation"] = {"clockwiseMm": 1, "counterclockwiseMm": -5}
+        self.workspace.write(1, self.draft)
+        machine = self.state()
+        job, filename = machine.current_drawing()
+        plan = machine.cut_plan(job, filename, .12)
+        self.assertFalse(plan["canUpload"])
+        self.assertTrue(plan["canPrepareXiao"])
+        self.assertFalse(plan["sp4CompensationApplied"])
+        self.assertIn("убирает контур", plan["issues"][0]["message"])
+        self.assertEqual(plan["pages"][0]["paths"][0]["points"], job["paths"][0]["points"])
+        self.assertEqual(self.export(machine, plan["planId"]), job["paths"][0]["points"])
+        with self.assertRaises(RequestError):
+            machine.upload({"planId": plan["planId"], "autoRunOff": True})
+        self.controller.upload_job.assert_not_called()
+
+    def test_global_trim_switch_hash_overrides_old_skip_list(self):
+        machine = self.state()
+        job, filename = machine.current_drawing()
+        job["materialWidthMm"] = 130
+        off = {**job, "wasteTrimEnabled": False}
+        on = {**job, "wasteTrimEnabled": True}
+        plan_off = machine.cut_plan(off, filename, .12)
+        plan_on = machine.cut_plan(on, filename, .12)
+        self.assertNotEqual(plan_off["planId"], plan_on["planId"])
+        self.assertEqual(plan_on["planId"], machine.cut_plan({**on, "skipTrimPasses": [1]}, filename, .12)["planId"])
+        self.assertFalse(plan_off["pages"][0]["wasteTrim"]["paths"])
+        self.assertTrue(plan_on["pages"][0]["wasteTrim"]["paths"])
+
     def test_real_machine_rejects_invalid_profile_on_startup(self):
         for value in (True, "1.5", float("inf"), float("nan"), -5.001, 5.001):
             with self.subTest(value=value), self.assertRaisesRegex(ValueError, "SP4"):

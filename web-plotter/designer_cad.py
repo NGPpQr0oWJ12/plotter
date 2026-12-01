@@ -48,6 +48,8 @@ MAX_NOTCH_SERIES = 100
 MAX_GROUP_DEPTH = 32
 MIN_NOTCH_SPACING_MM = 0.5
 NOTCH_BIND_TOLERANCE_MM = CURVE_TOLERANCE_MM
+NOTCH_SNAP_TOLERANCE_MM = 0.1
+NOTCH_INWARD_FRACTION = 0.2
 BINARY_DXF_SIGNATURE = b"AutoCAD Binary DXF\r\n\x1a\x00"
 IMPORT_DUPLICATE_POINTS = "Удалены повторяющиеся вершины или нулевые рёбра."
 IMPORT_INVALID_VERTEX = "Пропущены рёбра у вершины с недопустимыми координатами."
@@ -950,6 +952,7 @@ class _NotchContour:
         self.parent = parent
         self.closed = _closed(parent)
         self.circle = parent["type"] == "circle"
+        self._contact_edges = None
         if self.circle:
             self.length = math.tau * parent["radius"]
         else:
@@ -977,16 +980,22 @@ class _NotchContour:
             return abs(math.dist(point.coords[0], self.parent["center"]) - self.parent["radius"])
         return self.line.distance(point)
 
-    def build(self, at, depth):
+    def contact(self, points):
+        return _unique_notch_contact(self.contacts(points))
+
+    def contacts(self, points):
+        if self._contact_edges is None:
+            edges = tuple(_quick_trim_edges(self.parent, MAX_POINTS))
+            self._contact_edges = edges, STRtree([edge.geometry for edge in edges])
+        return _notch_boundary_contacts(points, *self._contact_edges)
+
+    def frame(self, at):
         if self.circle:
             x, y = self.parent["center"]
             radius = self.parent["radius"]
-            if depth >= 2 * radius - POINT_EPSILON_MM:
-                raise CadDesignError("Насечка пересекает противоположную сторону. Уменьшите глубину.")
             angle = at / radius
             dx, dy = math.cos(angle), math.sin(angle)
-            start = [x + radius * dx, y + radius * dy]
-            end = [x + (radius - depth) * dx, y + (radius - depth) * dy]
+            return [x + radius * dx, y + radius * dy], (-dx, -dy)
         else:
             attach = self.line.interpolate(at)
             width = min(self.length / 4, 0.01)
@@ -1000,14 +1009,34 @@ class _NotchContour:
             magnitude = math.hypot(dx, dy)
             if magnitude <= POINT_EPSILON_MM:
                 raise CadDesignError("В этой точке не удалось определить направление насечки.")
-            normal_x, normal_y = -self.side * dy / magnitude, self.side * dx / magnitude
-            start = [attach.x, attach.y]
-            end = [attach.x + depth * normal_x, attach.y + depth * normal_y]
-            step = min(POINT_EPSILON_MM, depth / 4)
-            inside = Point(attach.x + step * normal_x, attach.y + step * normal_y)
-            cut = LineString([inside, end])
-            if self.line.intersects(cut) or self.closed and not self.polygon.covers(cut):
+            return [attach.x, attach.y], (-self.side * dy / magnitude, self.side * dx / magnitude)
+
+    def build(self, at, depth, *, direction=None, inside_only=False):
+        anchor, inward = self.frame(at)
+        reverse = False
+        if direction is not None:
+            reverse = sum(a * b for a, b in zip(inward, direction)) < 0
+            inward = tuple(-value for value in direction) if reverse else direction
+        inside = depth * NOTCH_INWARD_FRACTION if self.closed and not inside_only else depth
+        outside = depth - inside
+
+        def point(distance):
+            return [value + distance * step for value, step in zip(anchor, inward)]
+
+        start, end = point(-outside), point(inside)
+        if self.circle:
+            radius = self.parent["radius"]
+            radial = [(center - value) / radius for center, value in zip(self.parent["center"], anchor)]
+            if inside >= 2 * radius * sum(a * b for a, b in zip(inward, radial)) - POINT_EPSILON_MM:
+                raise CadDesignError("Насечка пересекает противоположную сторону. Уменьшите глубину.")
+        else:
+            inner_cut = LineString([point(min(POINT_EPSILON_MM, inside / 4)), end])
+            outer_cut = LineString([start, point(-min(POINT_EPSILON_MM, outside / 4))]) if outside else None
+            if (self.line.intersects(inner_cut) or self.closed and not self.polygon.covers(inner_cut)
+                    or outer_cut is not None and self.polygon.intersects(outer_cut)):
                 raise CadDesignError("Насечка пересекает границу детали. Выберите другую точку или уменьшите глубину.")
+        if reverse:
+            start, end = end, start
         return _new_shape(self.parent, "line", start=start, end=end, notch=True, parentId=self.parent["id"])
 
     def edge(self, point):
@@ -1040,9 +1069,9 @@ class _NotchContour:
                 yield LineString([start, *_bulge_points(start, end, bulges[index] if bulges else 0)])
 
 
-def _notch(parent, point, depth):
+def _notch(parent, point, depth, *, inside_only=False):
     contour = _NotchContour(parent)
-    return contour.build(contour.project(point), depth)
+    return contour.build(contour.project(point), depth, inside_only=inside_only)
 
 
 def _notch_series(contour, options, depth):
@@ -1070,89 +1099,146 @@ def _notch_series(contour, options, depth):
     return [contour.build(position, depth) for position in positions]
 
 
-def _check_notch_spacing(shapes, siblings):
+def _check_notch_spacing(shapes, siblings, parent):
     anchors = []
     lines = []
     budget = MAX_POINTS
+    contour = _NotchContour(parent)
+
+    def anchor(points):
+        contact = contour.contact(points)
+        return contact[1] if contact is not None else points[0]
+
     for entity in siblings:
         path = _path(entity, budget)
         budget -= len(path["points"])
-        anchors.append(path["points"][0])
+        anchors.append(anchor(path["points"]))
         lines.append(_line_geometry(path))
     tree = STRtree(lines)
     added = []
     for shape in shapes:
-        start = shape["start"]
-        line = LineString([start, shape["end"]])
+        points = _path(shape)["points"]
+        start = anchor(points)
+        line = LineString(points)
         x1, y1, x2, y2 = line.bounds
         gap = MIN_NOTCH_SPACING_MM
         nearby = ((anchors[index], lines[index]) for index in tree.query(box(x1 - gap, y1 - gap, x2 + gap, y2 + gap)))
-        for anchor, existing in (*nearby, *added):
-            if math.dist(start, anchor) < gap or line.intersects(existing):
+        for other, existing in (*nearby, *added):
+            if math.dist(start, other) < gap or line.intersects(existing):
                 raise CadDesignError("Насечки пересекаются или расположены ближе 0,5 мм друг к другу.")
         added.append((start, line))
 
 
-def _notch_endpoint_matches(candidates, points):
-    queries = [Point(point) for point in points]
-    tolerance = NOTCH_BIND_TOLERANCE_MM + POINT_EPSILON_MM
-    budget = MAX_POINTS
-    for entity in candidates:
-        contour = _NotchContour(entity, budget, require_simple=False)
-        if not contour.circle:
-            budget -= len(contour.line.coords)
-        for index, query in enumerate(queries):
-            if contour.distance(query) <= tolerance:
-                yield contour, index, query
+def _notch_boundary_contacts(points, edges, tree, *, tolerance=NOTCH_SNAP_TOLERANCE_MM):
+    """Find real crossings first, then eligible endpoint projections."""
+    exact = []
+    for first, last in pairwise(points):
+        if math.dist(first, last) <= POINT_EPSILON_MM:
+            continue
+        stroke = _QuickTrimEdge(first, last)
+        line = stroke.geometry
+        for index in tree.query(line):
+            edge = edges[index]
+            if edge.center is None and tree.geometries[index].intersection(line).length > POINT_EPSILON_MM:
+                raise CadDesignError("Насечка совпадает с участком контура. Укажите другую точку.")
+            exact.extend((0.0, edge.at(position)) for position in _quick_trim_crossings(edge, stroke))
+    if exact:
+        return exact
+
+    tolerance += POINT_EPSILON_MM
+    near = []
+    for point in (points[0], points[-1]):
+        x, y = point
+        for index in tree.query(box(x - tolerance, y - tolerance, x + tolerance, y + tolerance)):
+            edge = edges[index]
+            position, gap = edge.project(point)
+            if edge.length > POINT_EPSILON_MM and gap <= tolerance:
+                near.append((gap, edge.at(position)))
+    return near
+
+
+def _unique_notch_contact(matches):
+    if not matches:
+        return None
+    closest = min(matches, key=lambda match: match[0])
+    if any(abs(gap - closest[0]) <= POINT_EPSILON_MM and math.dist(point, closest[1]) > POINT_EPSILON_MM
+           for gap, point in matches):
+        raise CadDesignError("Насечка примыкает к нескольким сторонам. Укажите контур и точку явно.")
+    return closest
+
+
+def _notch_index_candidates(index, points):
+    if index is None:
+        return []
+    contours, tree = index
+    x0, y0, x1, y1 = LineString(points).bounds
+    tol = NOTCH_SNAP_TOLERANCE_MM + POINT_EPSILON_MM
+    return [contours[position] for position in tree.query(box(x0 - tol, y0 - tol, x1 + tol, y1 + tol))]
+
+
+def _nearest_notch_owner(candidates, points):
+    matches = []
+    for contour in candidates:
+        contact = contour.contact(points)
+        if contact is not None:
+            gap, anchor = contact
+            matches.append((gap, contour, anchor))
+    if not matches:
+        return None
+    closest = min(matches, key=lambda match: match[0])
+    if sum(gap <= closest[0] + POINT_EPSILON_MM for gap, _, _ in matches) > 1:
+        raise CadDesignError("Насечка примыкает к нескольким контурам. Укажите контур и точку явно.")
+    _, contour, anchor = closest
+    contour.require_simple()
+    return contour, anchor
 
 
 def _find_notch_attachment(existing, by_id, options):
     requested = options.get("parentId")
-    path = _path(existing)
-    if "parentId" in existing:
-        if requested is not None and requested != existing["parentId"]:
+    points = _path(existing)["points"]
+    bound = existing.get("parentId")
+    if bound is not None:
+        if requested is not None and requested != bound:
             raise CadDesignError("Насечку можно переместить только по её исходному контуру.")
-        parent = _selected(by_id, existing["parentId"])
-        return _NotchContour(parent), _point(options.get("point", path["points"][0]))
-
-    points = [_point(options["point"])] if "point" in options else [path["points"][0], path["points"][-1]]
-    if requested is not None:
-        candidates = [_selected(by_id, requested)]
+        requested = bound
+    if requested is None:
+        scope = _notch_scope(existing)
+        alternative = (scope[0], False)
+        indices = _notch_conversion_index(by_id.values(), set(), {scope, alternative})
+        index = indices.get(scope)
     else:
-        candidates = (entity for entity in by_id.values() if not entity.get("notch") and entity["type"] != "point")
-
-    match = None
-    error = "Насечка примыкает к нескольким сторонам. Укажите контур и точку явно."
-    tolerance = NOTCH_BIND_TOLERANCE_MM + POINT_EPSILON_MM
-    for contour, index, query in _notch_endpoint_matches(candidates, points):
-        if match is not None:
-            raise CadDesignError(error)
-        if "point" not in options and contour.parent["type"] == "polyline":
-            nearby = (edge for edge in contour.polyline_edges() if edge.distance(query) <= tolerance)
-            next(nearby, None)
-            if next(nearby, None) is not None:
-                raise CadDesignError(error)
-        match = contour, points[index]
+        contour = _NotchContour(_selected(by_id, requested))
+    if "point" in options:
+        point = _point(options["point"])
+        if bound is not None:
+            return contour, point
+        candidates = _notch_index_candidates(index, [point, point]) if requested is None else [contour]
+        points = [point, point]
+    else:
+        candidates = _notch_index_candidates(index, points) if requested is None else [contour]
+    match = _nearest_notch_owner(candidates, points)
+    if match is None and requested is None and scope[1]:
+        match = _nearest_notch_owner(_notch_index_candidates(indices.get(alternative), points), points)
     if match is None:
         raise CadDesignError("Не найден соседний край насечки. Укажите контур и точку на нём.")
-    contour, point = match
-    contour.require_simple()
-    return contour, point
+    return match
 
 
-def _edit_notches(entities, by_id, operation, options):
+def _is_cut_notch(entity):
+    return entity.get("notch") and not entity.get("reference")
+
+
+def _edit_notches(entities, by_id, operation, options, *, inside_only=False):
     depth = _positive(options.get("depth"), "Глубина")
     if operation == "notch-edit":
         existing = by_id.get(_text(options.get("id"), "идентификатор насечки", 128))
-        if (not existing or not existing.get("notch") or existing["type"] not in ("line", "polyline")
+        if (not existing or not _is_cut_notch(existing) or existing["type"] not in ("line", "polyline")
                 or _closed(existing)):
             raise CadDesignError("Выберите открытую насечку.")
         contour, point = _find_notch_attachment(existing, by_id, options)
         parent = contour.parent
-        shape = contour.build(contour.project(point), depth)
-        shape.update(id=existing["id"], layer=existing["layer"])
-        if "reference" in existing:
-            shape["reference"] = existing["reference"]
+        direction = _notch_direction(_notch_stroke(existing)) if contour.closed and "point" not in options else None
+        shape = _keep_notch_identity(contour.build(contour.project(point), depth, direction=direction), existing)
         shapes = [shape]
         result = [shapes[0] if entity["id"] == existing["id"] else entity for entity in entities]
         ignored = existing["id"]
@@ -1161,11 +1247,11 @@ def _edit_notches(entities, by_id, operation, options):
         if operation == "notch-series":
             shapes = _notch_series(_NotchContour(parent), options, depth)
         else:
-            shapes = [_notch(parent, _point(options.get("point")), depth)]
+            shapes = [_notch(parent, _point(options.get("point")), depth, inside_only=inside_only)]
         result = [*entities, *shapes]
         ignored = None
-    _check_notch_spacing(shapes, [entity for entity in entities
-                                 if entity.get("parentId") == parent["id"] and entity["id"] != ignored])
+    _check_notch_spacing(shapes, [entity for entity in entities if entity.get("parentId") == parent["id"]
+                                 and entity["id"] != ignored and _is_cut_notch(entity)], parent)
     return result, shapes
 
 
@@ -1179,6 +1265,21 @@ def _notch_stroke(entity):
 
 def _notch_scope(entity):
     return tuple(entity.get("groupPath", ())), entity.get("reference", False)
+
+
+def _notch_direction(points):
+    length = math.dist(points[0], points[-1])
+    if length <= POINT_EPSILON_MM:
+        raise CadDesignError("Глубину насечки с совпадающими концами изменить нельзя.")
+    return tuple((end - start) / length for start, end in zip(points[0], points[-1]))
+
+
+def _keep_notch_identity(shape, source):
+    shape.update(id=source["id"], layer=source["layer"])
+    for flag in ("reference", "importDamaged", "importIssues"):
+        if flag in source:
+            shape[flag] = source[flag]
+    return shape
 
 
 def _notch_conversion_index(entities, selected, scopes):
@@ -1265,80 +1366,95 @@ def _convert_notch(entities, by_id, options):
     return result, [replacements.get(identifier, by_id[identifier]) for identifier in ids], warnings, bool(changes)
 
 
-def _notch_boundaries(entities, parents, scopes):
-    boundaries, groups = {}, defaultdict(list)
-    budget = MAX_POINTS
-    for entity in entities:
-        if entity.get("notch") or entity["type"] == "point":
-            continue
-        identifier, scope = entity["id"], _notch_scope(entity)
-        if identifier not in parents and scope not in scopes:
-            continue
-        path = _path(entity, budget)
-        budget -= len(path["points"])
-        line = _line_geometry(path)
-        if identifier in parents:
-            boundaries[identifier] = line
-        if scope in scopes:
-            groups[scope].append(line)
-    return boundaries, {scope: STRtree(lines) for scope, lines in groups.items()}, budget
-
-
 def _resize_all_notches(entities, options):
     depth = _positive(options.get("depth"), "Глубина")
-    changes = []
-    for entity in entities:
-        if not entity.get("notch"):
-            continue
-        points = _notch_stroke(entity)
-        current = math.dist(points[0], points[-1])
-        if current <= POINT_EPSILON_MM:
-            raise CadDesignError("Глубину насечки с совпадающими концами изменить нельзя.")
-        if abs(current - depth) > POINT_EPSILON_MM:
-            changes.append((entity, points, depth / current))
-    if not changes:
+    marks = [entity for entity in entities if _is_cut_notch(entity)]
+    if not marks:
         return entities, [], [], False
-
-    parents = {entity["parentId"] for entity, _, _ in changes if "parentId" in entity}
-    scopes = {_notch_scope(entity) for entity, _, _ in changes if "parentId" not in entity}
-    boundaries, trees, budget = _notch_boundaries(entities, parents, scopes)
+    by_id = {entity["id"]: entity for entity in entities}
+    scopes = {_notch_scope(entity) for entity in marks if "parentId" not in entity}
+    index = _notch_conversion_index(entities, set(), scopes)
+    owners = {}
+    changed_groups = defaultdict(list)
     tolerance = NOTCH_BIND_TOLERANCE_MM + POINT_EPSILON_MM
     replacements = {}
-    for entity, points, factor in changes:
+    for entity in marks:
+        points = _notch_stroke(entity)
+        direction = _notch_direction(points)
+        current = math.dist(points[0], points[-1])
+        sampled = _path(entity)["points"]
         parent_id = entity.get("parentId")
-        anchor = 0
-        if parent_id is None and (tree := trees.get(_notch_scope(entity))) is not None:
-            contacts = [tree.query(Point(point), predicate="dwithin", distance=tolerance).size > 0
-                        for point in (points[0], points[-1])]
-            if contacts == [False, True]:
-                anchor = -1
-        base = points[anchor]
-        scaled = [[base[0] + (x - base[0]) * factor, base[1] + (y - base[1]) * factor] for x, y in points]
-        scaled[anchor] = base
-        geometry = {"start": scaled[0], "end": scaled[-1]} if entity["type"] == "line" else {"points": scaled}
-        shape = {**entity, **geometry}
+        match = None
         if parent_id is not None:
-            cut = _path(shape, budget)
-            budget -= len(cut["points"])
-            crossing = boundaries[parent_id].intersection(_line_geometry(cut))
-            if (crossing.length > POINT_EPSILON_MM
-                    or not crossing.is_empty and not Point(base).buffer(tolerance).covers(crossing)):
-                raise CadDesignError("Насечка пересекает границу детали. Уменьшите общую глубину.")
+            if parent_id not in owners:
+                owners[parent_id] = _NotchContour(by_id[parent_id])
+            match = _nearest_notch_owner([owners[parent_id]], sampled)
+            if match is None:
+                raise CadDesignError("Не найден соседний край насечки. Укажите контур и точку на нём.")
+        else:
+            candidates = _notch_index_candidates(index.get(_notch_scope(entity)), sampled)
+            match = _nearest_notch_owner(candidates, sampled)
+        if match is not None and match[0].closed:
+            contour, anchor = match
+            shape = _keep_notch_identity(contour.build(contour.project(anchor), depth, direction=direction), entity)
+            if (entity["type"] == "line" and entity.get("parentId") == shape["parentId"]
+                    and max(math.dist(entity[key], shape[key]) for key in ("start", "end")) <= POINT_EPSILON_MM):
+                continue
+            changed_groups[shape["parentId"]].append(shape)
+        else:
+            if abs(current - depth) <= POINT_EPSILON_MM:
+                continue
+            distances = [Point(point) for point in (points[0], points[-1])]
+            if match is not None:
+                base = match[1]
+            else:
+                touching = [any(contour.distance(point) <= tolerance for contour in candidates) for point in distances]
+                base = points[-1] if touching == [False, True] else points[0]
+            factor = depth / current
+            scaled = [[base[0] + (x - base[0]) * factor, base[1] + (y - base[1]) * factor] for x, y in points]
+            geometry = {"start": scaled[0], "end": scaled[-1]} if entity["type"] == "line" else {"points": scaled}
+            shape = {**entity, **geometry}
+            if match is not None and match[0].contact(_path(shape)["points"]) is None:
+                raise CadDesignError("Насечка потеряет привязку к контуру. Укажите другую глубину.")
         replacements[entity["id"]] = shape
+    if not replacements:
+        return entities, [], [], False
+    for parent_id, shapes in changed_groups.items():
+        siblings = [entity for entity in marks if entity.get("parentId") == parent_id
+                    and entity["id"] not in replacements]
+        _check_notch_spacing(shapes, siblings, by_id[parent_id])
     result = [replacements.get(entity["id"], entity) for entity in entities]
     return result, list(replacements.values()), [], True
 
 
-def _move_notches(entities, targets):
+def _translate_notch(entity, old_anchor, new_anchor, target):
+    dx, dy = (new - old for new, old in zip(new_anchor, old_anchor))
+    shape = {**entity, "id": uuid4().hex, "parentId": target["id"]}
+    shape.pop("groupPath", None)
+    if target.get("reference"):
+        shape["reference"] = True
+    if entity["type"] == "line":
+        for key in ("start", "end"):
+            x, y = entity[key]
+            shape[key] = [x + dx, y + dy]
+    else:
+        shape["points"] = [[x + dx, y + dy] for x, y in entity["points"]]
+    return shape
+
+
+def _move_notches(entities, targets, parents):
     if not targets or not entities:
         return []
-    lines = [(target, _line_geometry(_path(target))) for target in targets]
+    contours = [_NotchContour(target) for target in targets]
+    owners = {identifier: _NotchContour(parent, require_simple=False) for identifier, parent in parents.items()}
     result = []
     for entity in entities:
         points = _path(entity)["points"]
-        point = Point(points[0])
-        target, _ = min(lines, key=lambda record: record[1].distance(point))
-        result.append(_notch(target, points[0], math.dist(points[0], points[-1])))
+        contact = owners[entity["parentId"]].contact(points)
+        anchor = contact[1] if contact is not None else points[0]
+        target = min(contours, key=lambda contour: contour.distance(Point(anchor)))
+        new_anchor, _ = target.frame(target.project(anchor))
+        result.append(_translate_notch(entity, anchor, new_anchor, target.parent))
     return result
 
 
@@ -1396,6 +1512,98 @@ def _offset_shapes(entity, distance, *, line=None):
     if not result:
         raise CadDesignError("Смещение полностью убирает контур.")
     return result
+
+
+def _offset_notch_anchor(contour, targets, anchor, distance):
+    base, inward = contour.frame(contour.project(anchor))
+    signed = -distance if contour.closed else distance
+    direction = tuple(math.copysign(1, signed) * value for value in inward)
+
+    def point(length):
+        return [value + length * step for value, step in zip(base, direction)]
+
+    expected = point(abs(distance))
+    ray = [base, point(abs(distance) * 5 + NOTCH_BIND_TOLERANCE_MM)]
+    choices = []
+    for target in targets:
+        for gap, contact in target.contacts(ray):
+            along = sum((value - origin) * step for value, origin, step in zip(contact, base, direction))
+            if gap <= POINT_EPSILON_MM and along > POINT_EPSILON_MM:
+                choices.append((math.dist(expected, contact), target, contact))
+    if not choices:
+        raise CadDesignError("Не удалось перенести насечку на границу припуска.")
+    closest = min(choices, key=lambda item: item[0])
+    _, target, anchor = closest
+    if any(gap <= closest[0] + POINT_EPSILON_MM
+           and (other is not target or math.dist(anchor, contact) > POINT_EPSILON_MM)
+           for gap, other, contact in choices):
+        raise CadDesignError("Насечка примыкает к нескольким границам припуска.")
+    return target, anchor
+
+
+def _offset_loose_notch_contact(contour, candidates, selected_ids, points):
+    contact = contour.contact(points)
+    if contact is None:
+        return None
+    gap, anchor = contact
+    other_contacts = [
+        match for candidate in candidates if candidate.parent["id"] not in selected_ids
+        for match in candidate.contacts(points)
+    ]
+    if any(other_gap < gap - POINT_EPSILON_MM for other_gap, _ in other_contacts):
+        return None
+    # A duplicate line at the same attachment point is resolved by the selected offset contour.
+    if any(abs(other_gap - gap) <= POINT_EPSILON_MM and math.dist(anchor, point) > POINT_EPSILON_MM
+           for other_gap, point in other_contacts):
+        raise CadDesignError("Насечка примыкает к нескольким контурам.")
+    return contact
+
+def _offset_notches(entities, selected, source, targets, distance, warnings):
+    ids = {entity["id"] for entity in selected}
+    scopes = {_notch_scope(entity) for entity in selected}
+    loose = [entity for entity in entities if entity.get("notch") and "parentId" not in entity
+             and _notch_scope(entity) in scopes]
+    attached = [entity for entity in entities if entity.get("parentId") in ids]
+    if not attached and not loose:
+        return {}
+    indexed = _notch_conversion_index(entities, set(), {_notch_scope(entity) for entity in loose})
+    parent_ids = {entity["parentId"] for entity in attached}
+    parents = {entity["id"]: _NotchContour(entity) for entity in selected if entity["id"] in parent_ids}
+    contour = _NotchContour(source)
+    contours = [_NotchContour(target) for target in targets]
+    replacements = {}
+    skipped = 0
+    for entity in (*attached, *loose):
+        points = _path(entity)["points"]
+        parent_id = entity.get("parentId")
+        try:
+            if parent_id is not None:
+                contact = parents[parent_id].contact(points)
+                if contact is None:
+                    raise CadDesignError("Не найден край привязанной насечки для переноса на припуск.")
+            else:
+                candidates = _notch_index_candidates(indexed.get(_notch_scope(entity)), points)
+                if not any(candidate.parent["id"] in ids for candidate in candidates):
+                    continue
+                contact = _offset_loose_notch_contact(contour, candidates, ids, points)
+                if contact is None:
+                    continue
+            gap, anchor = contact
+            target, new_anchor = _offset_notch_anchor(contour, contours, anchor, distance)
+            old_anchor = min((points[0], points[-1]), key=lambda point: math.dist(point, anchor)) if gap else anchor
+            shape = _translate_notch(entity, old_anchor, new_anchor, target.parent)
+            contact = target.contact(_path(shape)["points"])
+            if contact is None or math.dist(contact[1], new_anchor) > POINT_EPSILON_MM:
+                raise CadDesignError("Не удалось сохранить привязку насечки после припуска.")
+        except CadDesignError:
+            if parent_id is not None:
+                raise
+            skipped += 1
+            continue
+        replacements[entity["id"]] = shape
+    if skipped:
+        warnings.append(f"Насечки без однозначной привязки или границы для переноса оставлены на месте ({skipped}).")
+    return replacements
 
 
 def _intersections(target, cutter):
@@ -1732,11 +1940,9 @@ MAX_TRIM_CHECKS = 250_000
 
 
 def _trim_canvas_category(entity):
-    if entity.get("notch"):
-        return "notches"
     if entity.get("reference") or entity["type"] == "point":
         return "guides"
-    return "cut"
+    return "notches" if entity.get("notch") else "cut"
 
 
 def _quick_trim(entities, options):
@@ -1932,6 +2138,7 @@ def _quick_trim(entities, options):
             warnings = ["Обрезанная кривая представлена полилинией."]
     result = []
     remaining_notch_points = MAX_POINTS
+    notch_edges = {}
     for entity in entities:
         if entity["id"] in replacements:
             result.extend(shape for _, _, shape in replacements[entity["id"]])
@@ -1946,7 +2153,12 @@ def _quick_trim(entities, options):
         path = _path(entity, remaining_notch_points)
         remaining_notch_points -= len(path["points"])
         track_checks(len(contour.edges) + len(replacements[parent]))
-        at = contour.position(path["points"][0])
+        if parent not in notch_edges:
+            notch_edges[parent] = STRtree([edge.geometry for edge in contour.edges])
+        points = path["points"]
+        contact = _unique_notch_contact(_notch_boundary_contacts(points, contour.edges, notch_edges[parent],
+                                                                 tolerance=NOTCH_BIND_TOLERANCE_MM))
+        at = contour.position(contact[1] if contact is not None else points[0])
         for start, end, shape in replacements[parent]:
             if start - POINT_EPSILON_MM <= at <= end + POINT_EPSILON_MM or (
                     contour.closed and start - POINT_EPSILON_MM <= at + contour.length <= end + POINT_EPSILON_MM):
@@ -2414,16 +2626,20 @@ def _insert_points(entity, options):
     raise CadDesignError("Точки можно добавлять на отрезках, полилиниях и сплайнах.")
 
 
-def _replace(entities, ids, new_shapes, *, keep_original=False):
-    attached = [entity for entity in entities if entity.get("parentId") in ids]
-    replacements = [*new_shapes, *_move_notches(attached, new_shapes)]
+def _replace(entities, ids, new_shapes, *, keep_original=False, notch_replacements=None):
+    if notch_replacements is None:
+        attached = [entity for entity in entities if entity.get("parentId") in ids]
+        parents = {entity["id"]: entity for entity in entities if entity["id"] in ids}
+        moved = _move_notches(attached, new_shapes, parents)
+        notch_replacements = dict(zip((entity["id"] for entity in attached), moved))
+    replaced = ids | notch_replacements.keys()
     result = []
     for entity in entities:
-        if entity["id"] not in ids and entity.get("parentId") not in ids:
+        if entity["id"] not in replaced and entity.get("parentId") not in ids:
             result.append(entity)
         elif keep_original:
             result.append({**entity, "reference": True})
-    return [*result, *replacements]
+    return [*result, *new_shapes, *notch_replacements.values()]
 
 
 OUTLINE_SIMPLIFY_TOLERANCE_MM = 0.02
@@ -2603,7 +2819,10 @@ def _outline_notch_owners(attached, edges, identifiers, *, allow_missing=False):
     tolerance = NOTCH_BIND_TOLERANCE_MM + POINT_EPSILON_MM
     owners = {}
     for notch in attached:
-        base = _path(notch)["points"][0]
+        points = _path(notch)["points"]
+        contact = _unique_notch_contact(_notch_boundary_contacts(points, edges, tree,
+                                                                 tolerance=NOTCH_BIND_TOLERANCE_MM))
+        base = contact[1] if contact is not None else points[0]
         x, y = base
         matching = []
         for index in tree.query(box(x - tolerance, y - tolerance, x + tolerance, y + tolerance)):
@@ -2825,20 +3044,23 @@ def _fillet_removes_contact(edge, point, tolerance):
 def _fillet_notches(entities, removed, source):
     scope = _notch_scope(source)
     all_edges = [edge for pair in removed.values() for edge in pair]
+    all_removed = {**removed, None: all_edges}
+    trees = {parent: STRtree([edge.geometry for edge in edges]) for parent, edges in all_removed.items()}
     for entity in entities:
         if not entity.get("notch"):
             continue
         parent = entity.get("parentId")
         if parent in removed:
-            points = _notch_stroke(entity)[:1]
-            edges, tolerance = removed[parent], NOTCH_BIND_TOLERANCE_MM + POINT_EPSILON_MM
+            tolerance = NOTCH_BIND_TOLERANCE_MM
         elif parent is None and _notch_scope(entity) == scope:
-            stroke = _notch_stroke(entity)
-            points = [stroke[0], stroke[-1]]
-            edges, tolerance = all_edges, POINT_EPSILON_MM
+            tolerance = POINT_EPSILON_MM
         else:
             continue
-        if any(_fillet_removes_contact(edge, point, tolerance) for edge in edges for point in points):
+        edges = all_removed[parent]
+        points = _path(entity)["points"]
+        contacts = _notch_boundary_contacts(points, edges, trees[parent], tolerance=tolerance)
+        if any(_fillet_removes_contact(edge, point, tolerance + POINT_EPSILON_MM)
+               for edge in edges for _, point in contacts):
             raise CadDesignError("Уменьшите радиус: скругление удаляет место привязки насечки.")
 
 
@@ -4258,7 +4480,7 @@ def _scale_design(entities, by_id, options):
     return changed, [entity for entity in changed if entity["id"] in ids], warnings
 
 
-def edit_design(entities, operation, options):
+def edit_design(entities, operation, options, *, notch_inside_only=False):
     entities = validate_design(entities)
     if not isinstance(options, dict):
         raise CadDesignError("Неверные параметры операции с чертежом.")
@@ -4312,7 +4534,7 @@ def edit_design(entities, operation, options):
         elif operation == "scale":
             result, shapes, warnings = _scale_design(entities, by_id, options)
         elif operation in ("notch", "notch-series", "notch-edit"):
-            result, shapes = _edit_notches(entities, by_id, operation, options)
+            result, shapes = _edit_notches(entities, by_id, operation, options, inside_only=notch_inside_only)
         elif operation == "notch-convert":
             result, shapes, warnings, changed = _convert_notch(entities, by_id, options)
         elif operation == "notch-depth-all":
@@ -4342,7 +4564,8 @@ def edit_design(entities, operation, options):
             shapes = _offset_shapes(source, distance, line=line)
             for shape in shapes:
                 shape.pop("reference", None)
-            result = _replace(entities, set(offset_ids), shapes, keep_original=keep)
+            moved = _offset_notches(entities, selected, source, shapes, distance, warnings)
+            result = _replace(entities, set(offset_ids), shapes, keep_original=keep, notch_replacements=moved)
             if source.get("bulges") or any(entity["type"] in ("spline", "ellipse") for entity in selected):
                 warnings.append("Смещённая кривая представлена полилинией.")
             if len(shapes) > 1:

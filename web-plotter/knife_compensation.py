@@ -11,13 +11,29 @@ from shapely.geometry import LineString, Polygon
 from shapely.geometry.polygon import orient
 
 from cad import MANUAL_CLOSURE_TOLERANCE_MM, repair_closed_contours
-from machine import MAX_PATHS, MAX_POINTS, PlotterError
+from machine import MAX_PATHS, MAX_POINTS, PlotterError, number as bounded_number
+
+
+DEFAULT_SP4_COMPENSATION_MM = 1.5
+
+
+def sp4_compensation_from_left(left_mm):
+    return {"clockwiseMm": left_mm or 0.0, "counterclockwiseMm": -left_mm or 0.0}
+
+
+def validate_sp4_compensation(value):
+    if value is None:
+        return None
+    if not isinstance(value, dict):
+        raise PlotterError("Укажите автоматическую поправку SP4 или две поправки по направлению реза.")
+    clockwise = bounded_number(value.get("clockwiseMm"), "Поправка SP4 по часовой, мм", -5, 5)
+    counterclockwise = bounded_number(value.get("counterclockwiseMm"), "Поправка SP4 против часовой, мм", -5, 5)
+    return {"clockwiseMm": clockwise or 0.0, "counterclockwiseMm": counterclockwise or 0.0}
 
 
 def _perimeter_error(index):
     return PlotterError(f"Контур {index + 1}: периметр может состоять из открытых фрагментов. "
-                        "Откройте «Проверить контуры» и нажмите «Исправить». "
-                        "Если фрагменты остались, соедините их в один замкнутый контур в редакторе.")
+                        "Соедините фрагменты периметра и замкните контур в редакторе 2D.")
 
 
 def _joint(point, buckets):
@@ -128,7 +144,7 @@ def _entry_vertices(boundary, vertices, left_mm):
     return [list(point) for point in coords[start:] + coords[:start]]
 
 
-def _offset_ring(vertices, left_mm, number):
+def _offset_ring(vertices, clockwise_mm, counterclockwise_mm, number):
     if len(vertices) < 3 or any(
         not isinstance(point, (list, tuple)) or len(point) != 2
         or any(type(value) not in (int, float) or not isfinite(value) for value in point)
@@ -141,7 +157,10 @@ def _offset_ring(vertices, left_mm, number):
         raise PlotterError(f"Контур {number}: для поправки ножа нужен простой замкнутый контур без наложений.")
 
     ccw = polygon.exterior.is_ccw
-    distance = -left_mm if ccw else left_mm
+    distance = counterclockwise_mm if ccw else clockwise_mm
+    if not distance:
+        return vertices
+    left_mm = -distance if ccw else distance
     shifted = polygon.buffer(distance, join_style="mitre")
     if shifted.is_empty or shifted.geom_type != "Polygon" or shifted.interiors or not shifted.is_valid:
         raise PlotterError(f"Контур {number}: поправка ножа убирает контур, делит его или создаёт отверстие.")
@@ -159,15 +178,21 @@ def _offset_ring(vertices, left_mm, number):
     return points
 
 
-def compensate_closed_paths(paths, left_mm):
-    """Move each simple closed non-notch ring to the left of its own traversal.
+def compensate_closed_paths(paths, left_mm=0, *, sp4_compensation=None):
+    """Compensate each ring using its authored traversal direction.
 
-    A negative distance moves it to the right. The returned coordinates are
-    machine commands. Metadata and all open strokes stay in design coordinates.
+    A signed radial pair takes precedence over the legacy leftward distance.
+    Positive radial values expand a ring. Open strokes retain design coordinates.
     """
-    if type(left_mm) not in (float, int) or not isfinite(left_mm):
-        raise PlotterError("Поправка ножа должна быть конечным числом в миллиметрах.")
-    if not left_mm:
+    if sp4_compensation is None:
+        if type(left_mm) not in (float, int) or not isfinite(left_mm):
+            raise PlotterError("Поправка ножа должна быть конечным числом в миллиметрах.")
+        sp4_compensation = sp4_compensation_from_left(left_mm)
+    else:
+        sp4_compensation = validate_sp4_compensation(sp4_compensation)
+    clockwise = sp4_compensation["clockwiseMm"]
+    counterclockwise = sp4_compensation["counterclockwiseMm"]
+    if not (clockwise or counterclockwise):
         return paths if isinstance(paths, list) else list(paths)
     if len(paths) > MAX_PATHS:
         raise PlotterError(f"Для поправки ножа допустимо не более {MAX_PATHS} контуров.")
@@ -183,10 +208,12 @@ def compensate_closed_paths(paths, left_mm):
             raise PlotterError(f"Контур {number}: исходное задание превышает предел {MAX_POINTS} точек.")
         if path.get("closed") and not path.get("notch"):
             try:
-                vertices = _offset_ring(vertices, left_mm, number)
+                shifted = _offset_ring(vertices, clockwise, counterclockwise, number)
             except GEOSException as error:
                 raise PlotterError(f"Контур {number}: не удалось построить поправку ножа.") from error
-            path = {**path, "points": vertices}
+            if shifted is not vertices:
+                path = {**path, "points": shifted}
+                vertices = shifted
         output_count += len(vertices)
         if output_count > MAX_POINTS:
             raise PlotterError(f"Контур {number}: поправка ножа превышает предел {MAX_POINTS} точек.")

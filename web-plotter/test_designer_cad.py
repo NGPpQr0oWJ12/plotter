@@ -131,6 +131,7 @@ class DesignerCadTests(unittest.TestCase):
             with self.subTest(second=second), self.assertRaises(CadDesignError):
                 edit_design([a, second], "fillet", options)
         for mark in ({**line("mark", [0, 2], [2, 2]), "notch": True, "parentId": "a"},
+                     {**line("mark", [-4, 2], [1, 2]), "notch": True, "parentId": "a"},
                      {**line("mark", [2, 2], [0, 2]), "notch": True},
                      line("branch", [0, 0], [-20, 0])):
             with self.subTest(mark=mark), self.assertRaises(CadDesignError):
@@ -258,7 +259,7 @@ class DesignerCadTests(unittest.TestCase):
 
     def test_split_outline_preserves_the_prepared_cut_and_reattaches_notches(self):
         parent = {**square(), "bulges": [1, 0, 0, 0], "groupPath": ["detail"], "joined": True}
-        curved = {**line("curve-notch", [10, -10], [10, -9]), "notch": True, "parentId": parent["id"]}
+        curved = {**line("curve-notch", [10, -13], [10, -9]), "notch": True, "parentId": parent["id"]}
         corner = {**line("corner-notch", [20, 0], [19, 1]), "notch": True, "parentId": parent["id"]}
         before = [parent, curved, corner]
 
@@ -966,10 +967,10 @@ class DesignerCadTests(unittest.TestCase):
         legacy = prepare_design([{key: value for key, value in spline.items() if key != "fitMethod"}])["paths"]
         self.assertNotEqual(paths, legacy)
 
-    def test_offset_retains_reference_and_moves_inward_notch(self):
+    def test_offset_retains_reference_and_moves_crossing_notch(self):
         outline = {**square(), "groupPath": ["part", "outline-group"]}
-        added = edit_design([outline], "notch", {"id": "outline", "point": [8, 1], "depth": 3})
-        self.assertEqual(added["entities"][-1]["end"], [8, 3])
+        added = edit_design([outline], "notch", {"id": "outline", "point": [8, 1], "depth": 5})
+        self.assertEqual(added["entities"][-1]["end"], [8, 1])
         offset = edit_design(added["entities"], "offset", {"id": "outline", "distance": 2})
         old, old_notch, new, new_notch = offset["entities"]
         self.assertTrue(old["reference"])
@@ -980,12 +981,73 @@ class DesignerCadTests(unittest.TestCase):
         self.assertEqual(new["groupPath"], outline["groupPath"])
         self.assertNotIn("reference", new)
         self.assertEqual(new_notch["parentId"], new["id"])
-        self.assertEqual(new_notch["start"], [8, -2])
-        self.assertEqual(new_notch["end"], [8, 1])
+        self.assertEqual(new_notch["start"], [8, -6])
+        self.assertEqual(new_notch["end"], [8, -1])
         cut = prepare_design(offset["entities"])["paths"]
         self.assertEqual(len(cut), 2)
         self.assertEqual(min(x for x, _ in cut[0]["points"]), -2)
         self.assertTrue(cut[1]["notch"])
+
+    def test_offset_translates_outward_and_curved_marks_and_snaps_nearby_loose_mark(self):
+        parent = square()
+        outside = {**line("outside", [11, 0], [10, -3]), "layer": "Марки", "notch": True, "parentId": "outline"}
+        curved = {"id": "curved", "type": "polyline", "layer": "Марки", "closed": False,
+                  "points": [[6, -2], [7, .5], [8, 1]], "bulges": [.15, 0, 0],
+                  "notch": True, "parentId": "outline"}
+        reference = {**line("reference", [18, -1], [18, 1]), "notch": True,
+                     "parentId": "outline", "reference": True}
+        near = {**line("near", [14, -.1], [14, -5.1]), "notch": True}
+        far = {**line("far", [16, -.101], [16, -5.101]), "notch": True}
+        result = edit_design([parent, outside, curved, reference, near, far], "offset",
+                             {"ids": ["outline"], "distance": 2, "keepOriginal": False})
+        self.assertEqual(result["originalIds"], ["outline"])
+        remaining, new, moved_outside, moved_curved, moved_reference, moved_near = result["entities"]
+        self.assertEqual(remaining, far)
+        for mark in (moved_outside, moved_curved, moved_reference, moved_near):
+            self.assertEqual(mark["parentId"], new["id"])
+        self.assertTrue(moved_reference["reference"])
+        self.assertNotIn([moved_reference["id"]], prepare_design(result["entities"])["sourceIds"])
+        self.assertEqual((moved_outside["start"], moved_outside["end"], moved_outside["layer"]),
+                         ([11, -2], [10, -5], "Марки"))
+        for actual, expected in zip(moved_curved["points"], [[6, -4], [7, -1.5], [8, -1]]):
+            self.assertAlmostEqual(math.dist(actual, expected), 0)
+        self.assertEqual((moved_curved["bulges"], moved_curved["layer"]), (curved["bulges"], "Марки"))
+        self.assertAlmostEqual(math.dist(moved_near["start"], [14, -2]), 0)
+        self.assertAlmostEqual(math.dist(moved_near["end"], [14, -7]), 0)
+
+    def test_offset_uses_new_circle_radius_and_preserves_the_mark_side(self):
+        circle = {"id": "parent", "type": "circle", "center": [0, 0], "radius": 10}
+        notch = {**line("notch", [13, 0], [8, 0]), "notch": True, "parentId": "parent"}
+        result = edit_design([circle, notch], "offset", {"id": "parent", "distance": -2, "keepOriginal": False})
+        outline, moved = result["entities"]
+        self.assertEqual(outline["radius"], 8)
+        self.assertEqual((moved["start"], moved["end"], moved["parentId"]), ([11, 0], [6, 0], outline["id"]))
+
+    def test_offset_leaves_nearer_owner_and_moves_mark_on_coincident_outline(self):
+        mark = {**line("near", [12, -.08], [12, -4]), "notch": True}
+        outer = {**square(), "id": "other", "points": [[0, -.05], [20, -.05], [20, 20], [0, 20]]}
+        options = {"ids": ["outline"], "distance": 2, "keepOriginal": False}
+        result = edit_design([square(), outer, mark], "offset", options)
+        self.assertEqual(result["entities"][:2], [outer, mark])
+        duplicate = {**square(), "id": "other"}
+        result = edit_design([square(), duplicate, mark], "offset", options)
+        remaining, new, moved = result["entities"]
+        self.assertEqual(remaining, duplicate)
+        self.assertEqual(moved["parentId"], new["id"])
+        self.assertEqual(moved["start"], [12, -2])
+        self.assertFalse(result["warnings"])
+
+    def test_offset_keeps_loose_mark_ambiguous_at_different_points_and_moves_bound_mark(self):
+        outer = {**square(), "id": "other", "points": [[0, -.05], [20, -.05], [20, 20], [0, 20]]}
+        loose = {**line("loose", [12, -.08], [12, .9]), "notch": True}
+        bound = {**line("bound", [8, -1], [8, .9]), "notch": True, "parentId": "outline"}
+        result = edit_design([square(), outer, loose, bound], "offset", {"id": "outline", "distance": 1.5})
+        source, other, unchanged, original_mark, offset, moved = result["entities"]
+        self.assertTrue(source["reference"])
+        self.assertTrue(original_mark["reference"])
+        self.assertEqual((other, unchanged), (outer, loose))
+        self.assertEqual((moved["parentId"], moved["start"]), (offset["id"], [8, -2.5]))
+        self.assertIn("оставлены на месте (1)", result["warnings"][0])
 
     def test_offset_preserves_analytic_circle_and_handles_collapse(self):
         circle = {"id": "circle", "type": "circle", "center": [2, 3], "radius": 5}
@@ -1174,20 +1236,20 @@ class DesignerCadTests(unittest.TestCase):
         with self.assertRaises(CadDesignError):
             edit_design([spline], "insert-points", {"id": "spline", "point": [5, 5]})
 
-    def test_circle_notch_starts_on_exact_boundary(self):
+    def test_circle_notch_crosses_exact_boundary_in_twenty_eighty_ratio(self):
         circle = {"id": "circle", "type": "circle", "center": [2, 3], "radius": 5}
         result = edit_design([circle], "notch", {"id": "circle", "point": [2, 7], "depth": 1.5})
         notch = result["entities"][-1]
-        self.assertAlmostEqual(math.dist(notch["start"], [2, 8]), 0)
-        self.assertAlmostEqual(math.dist(notch["end"], [2, 6.5]), 0)
+        self.assertAlmostEqual(math.dist(notch["start"], [2, 9.2]), 0)
+        self.assertAlmostEqual(math.dist(notch["end"], [2, 7.7]), 0)
 
     def test_notch_series_on_selected_side_spaces_marks_between_ends(self):
         result = edit_design([square()], "notch-series", {
             "id": "outline", "scope": "edge", "point": [19, 13], "count": 3, "depth": 2,
         })
         marks = result["entities"][1:]
-        self.assertEqual([mark["start"] for mark in marks], [[20, 5], [20, 10], [20, 15]])
-        self.assertEqual([mark["end"] for mark in marks], [[18, 5], [18, 10], [18, 15]])
+        self.assertEqual([mark["start"] for mark in marks], [[21.6, 5], [21.6, 10], [21.6, 15]])
+        self.assertEqual([mark["end"] for mark in marks], [[19.6, 5], [19.6, 10], [19.6, 15]])
         self.assertTrue(all(mark["parentId"] == "outline" and mark["notch"] for mark in marks))
         self.assertEqual(result["selectedIds"], [mark["id"] for mark in marks])
         self.assertEqual(sum(path.get("notch", False) for path in prepare_design(result["entities"])["paths"]), 3)
@@ -1209,27 +1271,37 @@ class DesignerCadTests(unittest.TestCase):
         result = edit_design([rectangle], "notch-series", {
             "id": "outline", "scope": "contour", "point": [2, 0], "count": 4, "depth": 2,
         })
-        self.assertEqual([mark["start"] for mark in result["entities"][1:]], [[12, 0], [30, 2], [18, 10], [0, 8]])
+        self.assertEqual([mark["start"] for mark in result["entities"][1:]], [[12, -1.6], [31.6, 2], [18, 11.6], [-1.6, 8]])
 
-    def test_notch_depth_and_reanchoring_preserve_identity_and_reference(self):
-        parent = {**square(), "reference": True}
+    def test_notch_depth_and_reanchoring_preserve_identity(self):
+        parent = square()
         added = edit_design([parent], "notch", {"id": "outline", "point": [8, 0], "depth": 2})
         original = added["entities"][-1]
         resized = edit_design(added["entities"], "notch-edit", {"id": original["id"], "depth": 3})
-        self.assertEqual(resized["entities"][-1], {**original, "end": [8, 3]})
+        self.assertEqual(resized["entities"][-1], {**original, "start": [8, -4.0 * (3 / 5)], "end": [8, 3 * .2]})
         moved = edit_design(resized["entities"], "notch-edit", {
             "id": original["id"], "depth": 4, "point": [20.2, 12],
         })
-        self.assertEqual(moved["entities"][-1], {**original, "start": [20, 12], "end": [16, 12]})
-        self.assertTrue(moved["entities"][-1]["reference"])
+        self.assertEqual(moved["entities"][-1], {**original, "start": [23.2, 12], "end": [19.2, 12]})
         self.assertEqual(moved["selectedIds"], [original["id"]])
 
+    def test_reference_notch_is_a_guide_for_notch_editing_and_spacing(self):
+        parent = square()
+        guide = {**line("guide", [8, -1.6], [8, .4]), "reference": True, "notch": True, "parentId": "outline"}
+        entities = [parent, guide]
+        with self.assertRaisesRegex(CadDesignError, "открытую насечку"):
+            edit_design(entities, "notch-edit", {"id": guide["id"], "depth": 3})
+        result = edit_design(entities, "notch", {"id": parent["id"], "point": [8, 0], "depth": 2})
+        self.assertEqual(result["entities"][1], guide)
+        self.assertEqual(result["entities"][-1]["start"], guide["start"])
+        self.assertNotIn("reference", result["entities"][-1])
+
     def test_notch_edit_attaches_unbound_polyline_from_either_endpoint(self):
-        mark = {"id": "imported", "type": "polyline", "layer": "Насечки", "notch": True, "reference": True,
+        mark = {"id": "imported", "type": "polyline", "layer": "Насечки", "notch": True,
                 "points": [[10, 2], [10, 1], [10, 0.03]], "closed": False}
         result = edit_design([square(), mark], "notch-edit", {"id": "imported", "depth": 3})
-        self.assertEqual(result["entities"][-1], {**line("imported", [10, 0], [10, 3]), "layer": "Насечки",
-                                                  "reference": True, "notch": True, "parentId": "outline"})
+        self.assertEqual(result["entities"][-1], {**line("imported", [10, 3 * .2], [10, -2.4]), "layer": "Насечки",
+                                                  "notch": True, "parentId": "outline"})
         self.assertEqual(result["selectedIds"], ["imported"])
 
     def test_notch_convert_preserves_stroke_and_attaches_the_touching_endpoint(self):
@@ -1307,15 +1379,18 @@ class DesignerCadTests(unittest.TestCase):
         result = edit_design(draft, "notch-depth-all", {"depth": 10})
 
         self.assertTrue(result["changed"])
-        self.assertEqual(result["selectedIds"], ["pierce", "loose", "guide"])
-        self.assertEqual(result["entities"], [parent, {**attached, "end": [11, 8]},
-                                             {**loose, "points": [[40, 20], [42, 22], [46, 28]]},
-                                             {**reference, "end": [25, -10]}, draft[-1]])
+        self.assertEqual(result["selectedIds"], ["pierce", "loose"])
+        changed = result["entities"][1]
+        self.assertAlmostEqual(math.dist(changed["start"], [0.2, -6.4]), 0)
+        self.assertAlmostEqual(math.dist(changed["end"], [6.2, 1.6]), 0)
+        self.assertEqual({**changed, "start": attached["start"], "end": attached["end"]}, attached)
+        self.assertEqual(result["entities"][2:], [{**loose, "points": [[40, 20], [42, 22], [46, 28]]},
+                                                 reference, draft[-1]])
         repeated = edit_design(result["entities"], "notch-depth-all", {"depth": 10})
         self.assertFalse(repeated["changed"])
         self.assertEqual(repeated["entities"], result["entities"])
 
-    def test_notch_depth_all_keeps_the_touching_end_of_reversed_standalone_marks(self):
+    def test_notch_depth_all_uses_contact_and_direction_of_reversed_standalone_marks(self):
         group = ["group"]
         parent = {**square(), "groupPath": group}
         stroke = {**line("reverse", [8, 2], [8, 0]), "notch": True, "groupPath": group}
@@ -1326,25 +1401,46 @@ class DesignerCadTests(unittest.TestCase):
         result = edit_design([parent, unrelated, stroke, polyline], "notch-depth-all", {"depth": 4})
 
         self.assertTrue(result["changed"])
-        self.assertEqual(result["entities"], [parent, unrelated, {**stroke, "start": [8, 4]},
-                                              {**polyline, "points": [[12, 4], [12, 2], [12, 0]]}])
+        self.assertEqual(result["entities"][:2], [parent, unrelated])
+        for mark, x in zip(result["entities"][2:], (8, 12)):
+            self.assertEqual((mark["start"], mark["end"], mark["parentId"]), ([x, 0.8], [x, -3.2], "outline"))
 
     def test_notch_depth_all_refuses_a_crossing_or_unsupported_mark_atomically(self):
         parent = {**square(), "points": [[0, 0], [4, 0], [4, 1], [0, 1]]}
         mark = {**line("mark", [2, 0], [2, 0.5]), "notch": True, "parentId": parent["id"]}
         first = {**line("free", [10, 0], [10, 0.5]), "notch": True}
         with self.assertRaisesRegex(CadDesignError, "пересекает границу"):
-            edit_design([first, parent, mark], "notch-depth-all", {"depth": 2})
+            edit_design([first, parent, mark], "notch-depth-all", {"depth": 5})
         self.assertEqual(first["end"], [10, 0.5])
         invalid = {**square(), "notch": True}
         with self.assertRaisesRegex(CadDesignError, "открытой полилинией"):
             edit_design([first, invalid], "notch-depth-all", {"depth": 2})
         self.assertEqual(first["end"], [10, 0.5])
 
+    def test_notch_depth_all_normalizes_same_depth_and_snaps_at_most_a_tenth_mm(self):
+        parent = square()
+        legacy = {**line("legacy", [5, 0], [5, 5]), "notch": True, "parentId": "outline"}
+        near = {**line("near", [10, .1], [10, 5.1]), "notch": True}
+        beyond = {**line("beyond", [15, .101], [15, 5.101]), "notch": True}
+        original = [parent, legacy, near, beyond]
+        result = edit_design(original, "notch-depth-all", {"depth": 5})
+        self.assertTrue(result["changed"])
+        self.assertEqual(result["selectedIds"], ["legacy", "near"])
+        for mark, x in zip(result["entities"][1:3], (5, 10)):
+            self.assertEqual((mark["start"], mark["end"], mark["parentId"]), ([x, -4], [x, 1], "outline"))
+        self.assertEqual(result["entities"][-1], beyond)
+        self.assertFalse(edit_design(result["entities"], "notch-depth-all", {"depth": 5})["changed"])
+
+    def test_notch_depth_all_respects_the_nearer_open_edge(self):
+        edge = line("open", [0, -.06], [20, -.06])
+        mark = {**line("notch", [8, -.06], [8, -2.06]), "notch": True}
+        result = edit_design([square(), edge, mark], "notch-depth-all", {"depth": 5})
+        self.assertEqual(result["entities"][-1], {**mark, "end": [8, -5.06]})
+
     def test_ambiguous_or_floating_unbound_notch_requires_explicit_attachment(self):
         mark = {**line("imported", [10, 0.02], [10, 2]), "notch": True}
         duplicate = {**square(), "id": "other"}
-        with self.assertRaisesRegex(CadDesignError, "нескольким сторонам"):
+        with self.assertRaisesRegex(CadDesignError, "нескольким контурам"):
             edit_design([square(), duplicate, mark], "notch-edit", {"id": "imported", "depth": 3})
         corner = {**mark, "start": [0.02, 0.02], "end": [1, 1]}
         with self.assertRaisesRegex(CadDesignError, "нескольким сторонам"):
@@ -1359,16 +1455,16 @@ class DesignerCadTests(unittest.TestCase):
         placed = edit_design([square(), floating], "notch-edit", {
             "id": "imported", "depth": 3, "point": [20.04, 15], "parentId": "outline",
         })
-        self.assertEqual(placed["entities"][-1]["start"], [20, 15])
-        self.assertEqual(placed["entities"][-1]["end"], [17, 15])
+        self.assertEqual(placed["entities"][-1]["start"], [22.4, 15])
+        self.assertEqual(placed["entities"][-1]["end"], [19.4, 15])
 
     def test_notches_reject_opposite_boundary_and_conflicts_atomically(self):
         small = {**square(), "points": [[0, 0], [4, 0], [4, 1], [0, 1]]}
         with self.assertRaisesRegex(CadDesignError, "пересекает границу"):
-            edit_design([small], "notch", {"id": "outline", "point": [2, 0], "depth": 1})
+            edit_design([small], "notch", {"id": "outline", "point": [2, 0], "depth": 5})
         circle = {"id": "circle", "type": "circle", "center": [0, 0], "radius": 2}
         with self.assertRaisesRegex(CadDesignError, "противоположную сторону"):
-            edit_design([circle], "notch", {"id": "circle", "point": [2, 0], "depth": 4})
+            edit_design([circle], "notch", {"id": "circle", "point": [2, 0], "depth": 20})
 
         added = edit_design([square()], "notch", {"id": "outline", "point": [10, 0], "depth": 2})
         with self.assertRaisesRegex(CadDesignError, "ближе 0,5"):

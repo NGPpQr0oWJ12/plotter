@@ -43,10 +43,13 @@ from cad import MAX_FILE_BYTES, dwg_available, import_drawing, repair_closed_con
 from controller import (ACTIVE_CONTROLLER_EVENTS, CONTROLLER_PORT, EXTERNAL_CUT_EVENTS, HOLD_LEASE_SECONDS, TICKS_PER_MM,
                         Controller)
 from cut_journal import MAX_EVENTS, CutJournal
-from cut_plan import DEFAULT_WASTE_MARGIN_MM, prepare_cut_plan, section_local_limit, section_local_x
+from cut_plan import (DEFAULT_WASTE_MARGIN_MM, prepare_cut_plan, section_local_limit, section_local_x,
+                      validate_pass_trim_ranges, validate_skip_trim_passes, validate_waste_trim_enabled,
+                      validate_waste_trim_range)
 from demo_controller import DemoController
 from designer_cad import edit_design, import_design, prepare_design
 from fit_jobs import FitJobs
+from knife_compensation import DEFAULT_SP4_COMPENSATION_MM, sp4_compensation_from_left, validate_sp4_compensation
 from label_queue import LabelQueue, part_ends
 from machine import PlotterError, Simulator, build_plan, number
 from nesting import MAX_PART_NUMBER, NestingFitError, annotate_notches, identify_parts, nest_paths
@@ -365,29 +368,43 @@ class CutProgress:
 
 
 def drawing_key(job, filename, width, height, page_add, *, roll=False, extended_waste_trim=False,
-                knife_compensation_mm=0.0):
+                knife_compensation_mm=0.0, resolved_sp4_compensation=None):
     # A view or preferences save must not invalidate an unchanged drawing.
     paths = [{"layer": path.get("layer", "0"), "closed": path.get("closed", False),
               "points": [[float(x), float(y)] for x, y in path["points"]]} for path in job["paths"]]
     optimize = job.get("optimize", True)
     trims_planned = job.get("materialWidthMm") is not None
-    if roll or optimize or trims_planned or knife_compensation_mm:
+    has_sp4_setting = "sp4Compensation" in job
+    selected_sp4 = validate_sp4_compensation(job["sp4Compensation"]) if has_sp4_setting else None
+    compensate = (any(resolved_sp4_compensation.values()) if resolved_sp4_compensation is not None
+                  else bool(knife_compensation_mm) and not has_sp4_setting)
+    if roll or optimize or trims_planned or compensate:
         for source, path in zip(job["paths"], paths):
             part_number = source.get("partNumber")
             if type(part_number) is int and 1 <= part_number <= MAX_PART_NUMBER:
                 path["partNumber"] = part_number
-            if (optimize or trims_planned or knife_compensation_mm) and source.get("notch") is True:
+            if (optimize or trims_planned or compensate) and source.get("notch") is True:
                 path["notch"] = True
     document = [filename, width, height, page_add, CUT_TOOL, paths, optimize]
-    if knife_compensation_mm:
+    if has_sp4_setting:
+        document.append(["sp4-compensation-v1", selected_sp4, resolved_sp4_compensation])
+    elif knife_compensation_mm:
         document.append(["sp4-left-compensation-v1", float(knife_compensation_mm)])
+    trim_enabled = validate_waste_trim_enabled(job["wasteTrimEnabled"]) if "wasteTrimEnabled" in job else None
     if trims_planned:
-        margin = job.get("materialMarginMm") or DEFAULT_WASTE_MARGIN_MM
-        document.append(["waste-trim-v1", float(job["materialWidthMm"]), float(margin)])
+        margin = job.get("materialMarginMm", DEFAULT_WASTE_MARGIN_MM)
+        document.append(["waste-trim-v3", float(job["materialWidthMm"]), float(margin),
+                         validate_skip_trim_passes(job.get("skipTrimPasses", [])) if trim_enabled is None else []])
         if extended_waste_trim:
-            document.append("extended-waste-trim-v1")
+            document.append("extended-waste-trim-v2")
+    if trim_enabled is not None:
+        document.append(["waste-trim-enabled-v1", trim_enabled])
+    if "wasteTrimRange" in job:
+        document.append(["waste-trim-range-v1", validate_waste_trim_range(job["wasteTrimRange"])])
+    elif ranges := validate_pass_trim_ranges(job.get("passTrimRanges", [])):
+        document.append(["pass-trim-ranges-v1", ranges])
     if roll:
-        document.append(ROLL_PASS_LENGTH_MM)
+        document.append([ROLL_PASS_LENGTH_MM, float(job.get("materialMarginMm", 0))])
     if "cutContext" in job:
         document.append(job["cutContext"])
     return sha256(json.dumps(document, ensure_ascii=True, separators=(",", ":"), allow_nan=False).encode("ascii")).hexdigest()
@@ -539,7 +556,7 @@ class PlotterState:
         bounds = board.get("workrectMm", config["workrectMm"])
         width, height = bounds["x"], bounds["y"]
         self.demo_mode = demo
-        self.extended_waste_trim = demo or (not central and board.get("extendedWasteTrim") is True)
+        self.extended_waste_trim = demo or central or board.get("extendedWasteTrim") is True
         self.sp4_left_compensation_mm = 0.0 if demo or central else number(
             board.get("sp4LeftCompensationMm", 0), "Калибровка SP4 в профиле станка, мм", -5, 5)
         self.demo_cut_id = demo_cut_id
@@ -581,6 +598,13 @@ class PlotterState:
     def default_fabric_width(self):
         return min(DEFAULT_FABRIC_WIDTH_MM, self.simulator.height)
 
+    def upload_profile_issue(self):
+        if not self.xiao_path.name:
+            return "В профиле Plotter не указан путь к Xiao."
+        if not self.xiao_path.with_name("xparam.dat").is_file():
+            return "Рядом с Xiao не найден файл xparam.dat с настройками передачи."
+        return "Настройки Xiao не прошли проверку для прямой загрузки одного листа."
+
     def status(self, simulation=None):
         with self.workspace_lock:
             cut_status = self.cut_status()
@@ -608,7 +632,10 @@ class PlotterState:
                 "headCount": 1,
                 "directControl": not self.central_mode or self.demo_mode,
                 "directUpload": page_add is not None,
+                "uploadProfileIssue": self.upload_profile_issue() if page_add is None and not self.central_mode else None,
                 "sp4LeftCompensationMm": self.sp4_left_compensation_mm if page_add is not None else 0.0,
+                "sp4Compensation": sp4_compensation_from_left(self.sp4_left_compensation_mm or
+                                                             DEFAULT_SP4_COMPENSATION_MM),
                 "directRoll": True,
                 "continuousRoll": True,
                 "automaticRollFeed": self.demo_mode,
@@ -987,6 +1014,9 @@ class PlotterState:
             "paths": [path for index, path in enumerate(draft["paths"]) if index not in excluded],
             "optimize": optimization.get("routeApplied", True),
         }
+        for setting in ("skipTrimPasses", "passTrimRanges", "wasteTrimEnabled", "wasteTrimRange", "sp4Compensation"):
+            if setting in optimization:
+                job[setting] = optimization[setting]
         nesting = optimization.get("nesting")
         if nesting is not None:
             if nesting["widthMm"] is not None:
@@ -1104,18 +1134,33 @@ class PlotterState:
             self.loaded_plan = None
 
     def direct_plan_key(self, job, filename, page_add, *, roll):
+        _, _, active_sp4 = self.sp4_settings(job, page_add)
         return drawing_key(job, filename, self.simulator.width, self.simulator.height, page_add, roll=roll,
                            extended_waste_trim=self.extended_waste_trim,
-                           knife_compensation_mm=self.sp4_left_compensation_mm if page_add is not None else 0.0)
+                           knife_compensation_mm=self.sp4_left_compensation_mm if page_add is not None else 0.0,
+                           resolved_sp4_compensation=active_sp4)
 
     def real_direct_route(self, page_add):
         return page_add is not None and not (self.central_mode or self.demo_mode)
 
-    def plan_geometry(self, job, page_add, *, real_direct=False):
+    def sp4_settings(self, job, page_add):
+        real_direct = self.real_direct_route(page_add)
+        legacy = self.sp4_left_compensation_mm if real_direct else 0.0
+        if not isinstance(job, dict) or "sp4Compensation" not in job:
+            return "legacy", sp4_compensation_from_left(legacy), None
+        custom = validate_sp4_compensation(job["sp4Compensation"])
+        resolved = custom if custom is not None else sp4_compensation_from_left(legacy or DEFAULT_SP4_COMPENSATION_MM)
+        return ("custom" if custom is not None else "auto", resolved,
+                resolved if real_direct or self.demo_mode else None)
+
+    def plan_geometry(self, job, page_add, *, real_direct=False, sp4_compensation=None):
+        legacy = (self.sp4_left_compensation_mm if real_direct and isinstance(job, dict)
+                  and "sp4Compensation" not in job else 0.0)
         return prepare_cut_plan(job, self.simulator.width, self.simulator.height,
                                 PREVIEW_PAGE_ADD_MM if page_add is None else page_add,
                                 roll_pass_length_mm=ROLL_PASS_LENGTH_MM, extended_waste_trim=self.extended_waste_trim,
-                                knife_compensation_mm=self.sp4_left_compensation_mm if real_direct else 0.0,
+                                knife_compensation_mm=legacy,
+                                sp4_compensation=sp4_compensation,
                                 require_consistent_perimeters=real_direct)
 
     def cut_plan(self, job, filename, page_add=None, *, encoded_pages=None):
@@ -1123,23 +1168,27 @@ class PlotterState:
             raise RequestError("Укажите имя текущего чертежа.")
         width, height = self.simulator.width, self.simulator.height
         real_direct = self.real_direct_route(page_add)
-        plan = self.plan_geometry(job, page_add, real_direct=real_direct)
-        plan["sp4LeftCompensationMm"] = self.sp4_left_compensation_mm if real_direct else 0.0
-        plan["planId"] = self.direct_plan_key(job, filename, page_add, roll=plan["mode"] == "roll")
-        if self.companion_mode or self.central_mode:
-            plan["exportPlanId"] = drawing_key(job, filename, width, height, None, roll=True)
-        plan["filename"] = filename
-        plan["tool"] = CUT_TOOL
+        mode, selected_sp4, active_sp4 = self.sp4_settings(job, page_add)
+        plan = self.plan_geometry(job, page_add, real_direct=real_direct, sp4_compensation=active_sp4)
+        plan_id = self.direct_plan_key(job, filename, page_add, roll=plan["mode"] == "roll")
+        legacy = self.sp4_left_compensation_mm if real_direct and mode == "legacy" else 0.0
+        applied = bool(plan["pages"]) and bool(legacy or (active_sp4 is not None and any(active_sp4.values())))
         valid_route = bool(plan["pages"]) and not plan["issues"]
-        plan["canPrepareXiao"] = valid_route
-        if real_direct and not valid_route:
+        can_prepare = valid_route
+        if (real_direct or active_sp4 is not None) and not valid_route:
             nominal = self.plan_geometry(job, page_add)
-            plan["canPrepareXiao"] = bool(nominal["pages"]) and not nominal["issues"]
-            # The operator still needs the design measurements to inspect and repair the outline.
-            if plan["canPrepareXiao"]:
+            can_prepare = bool(nominal["pages"]) and not nominal["issues"]
+            if active_sp4 is not None and not plan["pages"] and nominal["pages"]:
+                # Keep the error and direct identity while showing the nominal passes for correction.
+                plan = {**nominal, "issues": plan["issues"]}
+            elif can_prepare:
                 for field in ("material", "repairableContourCount", "cutDistanceMm"):
                     plan[field] = nominal[field]
-        plan["canUpload"] = False
+        if self.companion_mode or self.central_mode:
+            plan["exportPlanId"] = drawing_key(job, filename, width, height, None, roll=True)
+        plan.update(sp4LeftCompensationMm=legacy, sp4Compensation=selected_sp4, sp4CompensationMode=mode,
+                    sp4CompensationApplied=applied, planId=plan_id, filename=filename, tool=CUT_TOOL,
+                    canPrepareXiao=can_prepare, canUpload=False)
         describe_section_continuations(plan, job)
         if page_add is None or not valid_route:
             return plan
@@ -1171,15 +1220,14 @@ class PlotterState:
             source, filename = self.current_drawing(cut_id, for_export=True)
             if shared_export:
                 expected = drawing_key(source, filename, self.simulator.width, self.simulator.height, None, roll=True)
-                preview = self.plan_geometry(source, page_add)
             else:
                 real_direct = self.real_direct_route(page_add)
-                preview = self.plan_geometry(source, page_add, real_direct=real_direct)
-                expected = self.direct_plan_key(source, filename, page_add, roll=preview["mode"] == "roll")
-                if expected == plan_id and real_direct and (self.sp4_left_compensation_mm or preview["issues"]):
-                    preview = self.plan_geometry(source, page_add)
+                _, _, active_sp4 = self.sp4_settings(source, page_add)
+                direct = self.plan_geometry(source, page_add, real_direct=real_direct, sp4_compensation=active_sp4)
+                expected = self.direct_plan_key(source, filename, page_add, roll=direct["mode"] == "roll")
             if expected != plan_id:
                 raise RequestError("Сохранённая раскладка изменилась. Подготовьте её заново.", HTTPStatus.CONFLICT)
+            preview = self.plan_geometry(source, page_add)
             if preview["issues"] or not preview["pages"]:
                 message = preview["issues"][0]["message"] if preview["issues"] else "В раскладке нет контуров."
                 raise RequestError(message)
@@ -1207,6 +1255,7 @@ class PlotterState:
         return nest_paths(
             data.get("paths"), width_mm=width, gap_mm=gap, margin_mm=margin, rotation=data.get("rotation", "none"),
             page_length_mm=self.roll_pass_length(self.controller.upload_page_add()), length_mm=data.get("lengthMm"),
+            next_pass_margin_mm=margin,
         )
 
     def upload(self, data):
@@ -1669,7 +1718,7 @@ class PlotterServer(PlotterState, ThreadingHTTPServer):
                                  for state in (self.demo, scoped)):
                     raise WorkspaceConflict("Раскладка используется виртуальным станком. Завершите или сбросьте раскрой.",
                                             code=WORKSPACE_IN_USE)
-                yield
+                yield scoped
         finally:
             with self.demo_scopes_lock:
                 if write:
@@ -2573,6 +2622,17 @@ class Handler(BaseHTTPRequestHandler):
         action = data.get("action")
         mode = data.get("mode")
         part_correction = data.get("partCorrection") is True
+        if path == "/api/orders" and action == "reopen-cut":
+            cut_id = data.get("id")
+            with self.server.guard_demo_workspace(cut_id, write=True, part_correction=True) as scoped:
+                result = (self.server.workspace.production_request(path, data) if self.server.local_companion_ui else
+                          self.server.production.reopen_cut(data))
+                for plotter in (self.server.demo, scoped):
+                    if plotter and plotter.selected_cut == cut_id:
+                        plotter.clear_cut()
+                        plotter.selected_cut = plotter.releasable_cut = None
+            self.json_response(result)
+            return
         if path == "/api/operator-workspace" and action == "save" and mode == "demo":
             with self.server.guard_demo_workspace(data.get("cutId"), write=True, part_correction=part_correction):
                 result = (self.server.workspace.production_request(path, data) if self.server.local_companion_ui else

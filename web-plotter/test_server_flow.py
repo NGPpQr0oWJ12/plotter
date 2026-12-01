@@ -176,6 +176,30 @@ class ServerFlowTests(unittest.TestCase):
         self.assertEqual(self.scoped_demo_request(first, "cut-context", {"action": "select", "cutId": first})["selectedCut"], first)
         self.assertIsNone(self.server.demo.selected_cut)
 
+    def test_reopen_cut_blocks_loaded_demo_then_detaches_only_its_idle_scope(self):
+        target = self.publish_demo_material("Ткань")
+        other = self.publish_demo_material("Подкладка")
+        for cut_id in (target, other):
+            self.scoped_demo_request(cut_id, "cut-context", {"action": "select", "cutId": cut_id})
+        orders = self.server.production.orders()["orders"]
+        order = next(item for item in orders if item["materials"][0]["id"] == target)
+        request = {"action": "reopen-cut", "id": target, "orderId": order["id"], "orderRevision": order["revision"]}
+        scope = self.server.demo_scopes[target].plotter
+        scope.loaded_plan = ("demo", "plan", 1)
+        error = self.request("/api/orders", request, HTTPStatus.CONFLICT)
+        self.assertEqual(error["code"], "workspace_in_use")
+        self.assertEqual(scope.selected_cut, target)
+
+        self.controller.reset_mock()
+        scope.loaded_plan = None
+        reopened = self.request("/api/orders", request)
+        self.assertTrue(reopened["published"])
+        self.assertFalse(reopened["cuts"][0]["released"])
+        self.assertIsNone(scope.selected_cut)
+        self.assertEqual(self.server.demo_scopes[other].plotter.selected_cut, other)
+        self.scoped_demo_request(target, "cut-context", {"action": "select", "cutId": target}, HTTPStatus.CONFLICT)
+        self.assertEqual(self.controller.mock_calls, [])
+
     def test_scoped_demo_capacity_keeps_unfinished_and_does_not_cache_unknown_materials(self):
         first = self.publish_demo_material("Первый")
         second = self.publish_demo_material("Второй")
@@ -635,6 +659,14 @@ class ServerFlowTests(unittest.TestCase):
                     save.side_effect = WorkspaceConflict("shared revision advanced")
                     self.assertEqual(json.loads(request("POST", "/api/workspace", HTTPStatus.CONFLICT, headers, payload)),
                                      {"error": "shared revision advanced"})
+
+                reopen = {"action": "reopen-cut", "id": "a" * 32, "orderId": "b" * 32, "orderRevision": 1}
+                reopened = {"id": reopen["orderId"], "published": 1, "revision": 2,
+                            "cuts": [{"id": reopen["id"], "released": False}]}
+                with patch.object(companion.workspace, "production_request", return_value=reopened) as fetch:
+                    response = request("POST", "/api/orders", HTTPStatus.OK, headers, json.dumps(reopen))
+                    self.assertEqual(json.loads(response), reopened)
+                    fetch.assert_called_once_with("/api/orders", reopen)
 
                 companion.registry_trash_pin = None
                 access_path = "/api/designer-access"
@@ -1342,7 +1374,7 @@ class ServerFlowTests(unittest.TestCase):
             self.assertEqual(len(plan["pages"]), 2)
             for page in plan["pages"]:
                 trim, = page["wasteTrim"]["paths"]
-                self.assertEqual([point[1] for point in trim["points"]], [-30, 1420])
+                self.assertEqual([point[1] for point in trim["points"]], [-50, 1480])
                 self.assertEqual(page["wasteTrim"]["pathEndIndices"], [7])
             armed = demo("control-session", {"action": "arm", "ready": True})
             token = armed["controlToken"]
@@ -1480,6 +1512,23 @@ class ServerFlowTests(unittest.TestCase):
         self.assertEqual(self.upload(plan, page=2, advanceConfirmed=True)["roll"]["page"], 2)
         self.controller.move_x.assert_called_once()
         self.controller.advance_material.assert_not_called()
+
+    def test_status_explains_unavailable_direct_upload_profile(self):
+        self.controller.upload_page_add.return_value = None
+        self.server.xiao_path = Path()
+        machine = self.server.status()["machine"]
+        self.assertFalse(machine["directUpload"])
+        self.assertIn("не указан путь", machine["uploadProfileIssue"])
+
+        self.server.xiao_path = Path(self.directory.name) / "Xiao.exe"
+        self.assertIn("xparam.dat", self.server.status()["machine"]["uploadProfileIssue"])
+        self.server.xiao_path.with_name("xparam.dat").write_bytes(b"invalid")
+        self.assertIn("не прошли проверку", self.server.status()["machine"]["uploadProfileIssue"])
+
+        self.controller.upload_page_add.return_value = 0.12
+        machine = self.server.status()["machine"]
+        self.assertTrue(machine["directUpload"])
+        self.assertIsNone(machine["uploadProfileIssue"])
 
     def test_demo_disallows_xiao_handoff_and_keeps_real_status(self):
         with closing(HTTPConnection("127.0.0.1", self.server.server_port, timeout=5)) as client:
@@ -1751,6 +1800,87 @@ class ServerFlowTests(unittest.TestCase):
         self.assertNotEqual(original, numbered)
         job["paths"][0]["notch"] = True
         self.assertNotEqual(numbered, drawing_key(job, "test", 500, 500, 0))
+
+    def test_manual_trim_range_persists_and_changes_safe_direct_upload(self):
+        self.server.extended_waste_trim = False
+        draft = drawing()
+        draft["paths"] = [{"layer": "part", "closed": True, "partNumber": 1,
+                           "points": [[10, 10], [50, 10], [50, 30], [10, 30]]}]
+        draft["excluded"] = []
+        draft["optimization"]["nesting"] = {"widthMm": 90, "gapMm": 3, "marginMm": 6, "rotation": "none"}
+
+        def preview_saved():
+            saved = self.server.workspace.read()["workspace"]
+            job, filename = self.server.workspace_drawing(saved)
+            return self.request("/api/cut-plan", {"job": job, "filename": filename})
+
+        revision = self.save(draft)
+        baseline = preview_saved()
+
+        selected = {"minY": 12.5004, "maxY": 73.0006}
+        draft["optimization"]["passTrimRanges"] = [{"pass": 1, **selected}]
+        revision = self.save(draft, revision)
+        saved = self.server.workspace.read()["workspace"]
+        job, filename = self.server.workspace_drawing(saved)
+        self.assertEqual(job["passTrimRanges"], [{"pass": 1, **selected}])
+        plan = self.request("/api/cut-plan", {"job": job, "filename": filename})
+        self.assertNotEqual(plan["planId"], baseline["planId"])
+        trim = plan["pages"][0]["wasteTrim"]
+        self.assertEqual(trim["range"], selected)
+        self.assertEqual(sorted(trim["paths"][0]["points"]), [[56, 12.501], [56, 73]])
+        self.upload(plan)
+        encoded = self.controller.upload_job.call_args.args[0]
+        self.assertEqual(sorted(encoded.vertex(index)[0][1] for index in (6, 7)), [12.511, 73.01])
+
+        invalid_range = {"minY": 0, "maxY": 91}
+        draft["optimization"]["passTrimRanges"] = [{"pass": 1, **invalid_range}]
+        revision = self.save(draft, revision)
+        invalid = preview_saved()
+        self.assertFalse(invalid["canUpload"])
+        self.assertFalse(invalid["canPrepareXiao"])
+        self.assertEqual(invalid["issues"][0]["code"], "invalid_pass_trim_range")
+        self.assertEqual(invalid["pages"][0]["wasteTrim"]["requestedRange"], invalid_range)
+        self.upload(invalid, expected=HTTPStatus.BAD_REQUEST)
+        self.controller.upload_job.assert_called_once()
+
+        draft["optimization"]["skipTrimPasses"] = [1]
+        self.save(draft, revision)
+        disabled = preview_saved()
+        self.assertTrue(disabled["canUpload"])
+        self.assertEqual(disabled["pages"][0]["wasteTrim"]["requestedRange"], invalid_range)
+
+    def test_common_trim_range_from_workspace_controls_each_pass_and_plan_identity(self):
+        self.server.extended_waste_trim = False
+        draft = drawing()
+        draft["paths"] = [{"layer": "part", "closed": True, "partNumber": index,
+                           "points": [[x, 10], [x + 40, 10], [x + 40, 30], [x, 30]]}
+                          for index, x in enumerate((10, 2600), 1)]
+        draft["excluded"] = []
+        selected = {"minY": 12, "maxY": 73}
+        legacy_range = {"minY": 0, "maxY": 80}
+        draft["optimization"].update(nesting={"widthMm": 90, "gapMm": 3, "marginMm": 6, "rotation": "none"},
+                                     wasteTrimRange=selected, passTrimRanges=[{"pass": 1, **legacy_range}])
+        self.save(draft)
+        job, filename = self.server.workspace_drawing(self.server.workspace.read()["workspace"])
+        self.assertEqual(job["wasteTrimRange"], selected)
+
+        def preview(job):
+            return self.request("/api/cut-plan", {"job": job, "filename": filename})
+
+        common = preview(job)
+        self.assertEqual(common["wasteTrimRange"], selected)
+        self.assertEqual([page["wasteTrim"]["range"] for page in common["pages"]], [selected, selected])
+        changed_legacy = preview({**job, "passTrimRanges": [{"pass": 2, "minY": 2, "maxY": 70}]})
+        self.assertEqual(changed_legacy["planId"], common["planId"])
+
+        changed_common = preview({**job, "wasteTrimRange": {**selected, "maxY": 74}})
+        self.assertNotEqual(changed_common["planId"], common["planId"])
+        legacy = preview({key: value for key, value in job.items() if key != "wasteTrimRange"})
+        self.assertIsNone(legacy["wasteTrimRange"])
+        self.assertEqual([page["wasteTrim"]["range"] for page in legacy["pages"]],
+                         [legacy_range, {"minY": 0, "maxY": 90}])
+        self.assertNotEqual(legacy["planId"], common["planId"])
+        self.controller.upload_job.assert_not_called()
 
     def test_waste_trim_is_last_in_direct_job_but_absent_from_xiao_dxf(self):
         draft = drawing()
@@ -2250,6 +2380,69 @@ class ServerFlowTests(unittest.TestCase):
         self.assertEqual(error["indices"], [0])
         result = self.request("/api/nest", {"paths": paths, "widthMm": 1450})
         self.assertEqual(result["widthMm"], 1450)
+
+    def test_nesting_reserves_twenty_mm_at_the_next_pass_and_trim_toggle_changes_the_plan(self):
+        paths = [{"partNumber": index, "closed": True,
+                  "points": [[0, y], [1100, y], [1100, y + 1300], [0, y + 1300]]}
+                 for index, y in enumerate((0, 1400, 2800), 1)]
+        layout = self.request("/api/nest", {"paths": paths, "widthMm": 1380, "gapMm": 15, "marginMm": 20})
+        job = {"paths": layout["paths"], "materialWidthMm": 1380, "materialMarginMm": 20}
+        payload = {"filename": "roll.dxf", "job": job}
+        plan = self.request("/api/cut-plan", payload)
+        first, following = plan["pages"]
+        self.assertEqual(layout["pageCount"], 2)
+        self.assertTrue(first["wasteTrim"]["enabled"])
+        trim, = first["wasteTrim"]["paths"]
+        edge = min(x for path in following["paths"] for x, _ in path["points"])
+        self.assertGreaterEqual(edge - trim["points"][0][0], 20 - 1e-6)
+        self.assertGreaterEqual(edge - following["startX"], 20 - 1e-6)
+        updated = self.request("/api/cut-plan", {**payload, "job": {**job, "skipTrimPasses": [1]}})
+        self.assertNotEqual(plan["planId"], updated["planId"])
+        self.assertFalse(updated["pages"][0]["wasteTrim"]["enabled"])
+        self.assertEqual(updated["pages"][0]["wasteTrim"]["paths"], [])
+        self.assertEqual(updated["pages"][0]["paths"], first["paths"])
+        self.assertEqual(updated["pages"][1]["wasteTrim"], following["wasteTrim"])
+
+    def test_cad_notch_with_a_small_gap_moves_with_allowance_and_cuts_before_its_outline(self):
+        outline = {"id": "outline", "type": "polyline", "layer": "Cut", "closed": True,
+                   "points": [[20, 20], [100, 20], [100, 70], [20, 70]]}
+        mark = {"id": "mark", "type": "line", "layer": "Notches", "notch": True,
+                "start": [55, 20.1], "end": [55, 24]}
+        resized = self.request("/api/cad/edit", {
+            "entities": [outline, mark], "operation": "notch-depth-all", "options": {"depth": 5},
+        })
+        attached = next(entity for entity in resized["entities"] if entity["id"] == mark["id"])
+        self.assertEqual(attached["parentId"], outline["id"])
+        self.assertCountEqual([attached["start"], attached["end"]], [[55, 16], [55, 21]])
+
+        offset = self.request("/api/cad/edit", {
+            "entities": resized["entities"], "operation": "offset",
+            "options": {"id": outline["id"], "distance": 2, "keepOriginal": True},
+        })
+        prepared = self.request("/api/cad/paths", {"entities": offset["entities"]})
+        paths = prepared["paths"]
+        self.assertEqual(len(paths), 2)
+        notch = next(path for path in paths if path.get("notch"))
+        contour = next(path for path in paths if path["closed"])
+        self.assertEqual(notch["layer"], mark["layer"])
+        self.assertEqual(notch["partNumber"], contour["partNumber"])
+        self.assertCountEqual(notch["points"], [[55, 14], [55, 19]])
+        self.assertEqual(min(y for _, y in contour["points"]), 18)
+
+        layout = self.request("/api/nest", {"paths": paths, "widthMm": 1380})
+        self.assertEqual(layout["partCount"], 1)
+        laid_notch = next(path for path in layout["paths"] if path.get("notch"))
+        laid_contour = next(path for path in layout["paths"] if path["closed"])
+        edge = min(y for _, y in laid_contour["points"])
+        self.assertAlmostEqual(edge - min(y for _, y in laid_notch["points"]), 4)
+        self.assertAlmostEqual(max(y for _, y in laid_notch["points"]) - edge, 1)
+        preview = self.request("/api/cut-plan", {
+            "filename": "notch-allowance.dxf", "job": {"paths": layout["paths"], "materialWidthMm": 1380},
+        })
+        self.assertTrue(preview["canPrepareXiao"])
+        notch_cut, outline_cut = preview["pages"][0]["paths"]
+        self.assertFalse(notch_cut["closed"])
+        self.assertTrue(outline_cut["closed"])
 
     def test_nesting_default_width_respects_machine_width(self):
         paths = [{"layer": "Крой", "closed": True, "points": [[0, 0], [500, 0], [500, 800], [0, 800]]}]

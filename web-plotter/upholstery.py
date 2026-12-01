@@ -2529,7 +2529,8 @@ def _pattern_entities(panel, allowance, depth, hole_allowance, edge_overrides, h
             elif index:
                 notch = _hole_notch(contour, material, Point(location), depth)
             else:
-                edited = edit_design([contour], "notch", {"id": contour["id"], "point": location, "depth": depth})
+                edited = edit_design([contour], "notch", {"id": contour["id"], "point": location, "depth": depth},
+                                     notch_inside_only=True)
                 notch = edited["entities"][-1]
         except (UpholsteryError, CadDesignError, GEOSException) as error:
             message = str(error) if not isinstance(error, GEOSException) else "Не удалось построить насечку."

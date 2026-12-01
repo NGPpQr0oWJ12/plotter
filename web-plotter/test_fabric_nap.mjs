@@ -6,7 +6,7 @@ import { runInNewContext } from "node:vm";
 const app = readFileSync(new URL("./static/app.js", import.meta.url), "utf8");
 const functions = ["bounds", "mapPath", "normalizeAngle", "rotateFabricNapPaths", "canFlipFabricNap", "flipFabricNap",
   "indexDrawingParts", "identifyDrawingParts", "expandToWholeParts", "partMembers", "unionPlacementBoxes",
-  "drawingHistoryState", "rememberDrawing", "stepDrawingHistory", "workspaceSnapshot"];
+  "drawingHistoryState", "rememberDrawing", "stepDrawingHistory", "cutSettingsSnapshot", "workspaceSnapshot"];
 const source = functions.map((name) => {
   const match = app.match(new RegExp(`^function ${name}\\([\\s\\S]*?^}`, "m"));
   assert.ok(match, name);
@@ -30,7 +30,9 @@ function runLayoutTest(body) {
     let workspaceChanges = 0, preview = false, kit = false, cutPlan = {}, pendingCanvasPlan = {}, measurementCloseHistory = null;
     const drawingUndo = [], drawingRedo = [];
     const source = { filename: "fixture.dxf", warnings: [] };
-    let nestingSettings = null, routeApplied = true;
+    let nestingSettings = null, routeApplied = true, wasteTrimEnabled = true, wasteTrimRange = null;
+    let passTrimRanges = [], sp4Compensation = null;
+    const legacyCutSettings = null;
     const restoringWorkspace = false, currentUpload = null, uploadUncertain = false, xiaoHandoff = null;
     const activeRun = null, cutProgress = null, controllerRoll = null, placementConflicts = new Set();
     const live = { stopAvailable: false }, simulation = { active: false }, contourDialog = { open: false };
