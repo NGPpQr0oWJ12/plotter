@@ -4,12 +4,13 @@ from bisect import bisect_left, bisect_right
 from collections import defaultdict, deque
 from dataclasses import dataclass
 from functools import lru_cache
+from heapq import nsmallest
 from math import atan2, cos, degrees, dist, fsum, radians, sin
 from random import Random
 
 from ezdxf.math.triangulation import mapbox_earcut_2d
 from shapely import LineString, Polygon, union_all
-from shapely.affinity import translate
+from shapely.affinity import affine_transform, translate
 from shapely.errors import GEOSException
 
 from cad import MAX_ABS_COORDINATE_MM, MAX_ENTITIES, MAX_POINTS, has_notch_role, repair_closed_contours
@@ -40,6 +41,10 @@ PASS_CLEARANCE_PADDING_MM = 0.003
 MAX_CONTOUR_POINTS = 128
 MAX_CLEARANCE_TESTS = 200_000
 MAX_CONTOUR_ROTATION_PARTS = 20
+MAX_DETAILED_LAYOUT_PARTS = 16
+MAX_DETAILED_PART_POINTS = 512
+MAX_DETAILED_SPLITS = 16
+DETAILED_OUTLINE_TOLERANCE_MM = 0.5
 
 
 class NestingFitError(PlotterError):
@@ -696,6 +701,50 @@ def _concave_footprint(part, paths, hull, budget):
     return points, triangles
 
 
+def _detailed_footprint(part, paths, hull):
+    """Build a bounded conservative footprint for a strongly recessed outline."""
+    members = [paths[index] for index in part.indices]
+    if len(hull) < 3 or sum(len(path.points) for path in members) > MAX_DETAILED_PART_POINTS:
+        return None
+    origin_x, origin_y = part.box.min_x, part.box.min_y
+    geometry = [(path, tuple((x - origin_x, y - origin_y) for x, y in path.points)) for path in members]
+    closed = [points for path, points in geometry if path.closed]
+    if len(closed) != 1:
+        return None
+    try:
+        outline = Polygon(closed[0])
+        # Near-convex pieces already have an adequate, much cheaper hull.
+        if not outline.is_valid or not 0 < outline.area < _area_twice(hull) * .45:
+            return None
+        padded = outline.simplify(0)
+        if len(padded.exterior.coords) > 32:
+            tolerance = DETAILED_OUTLINE_TOLERANCE_MM
+            padded = outline.simplify(tolerance).buffer(tolerance * 1.01, join_style="mitre")
+        if padded.geom_type != "Polygon" or padded.interiors or not padded.covers(outline):
+            return None
+
+        marks = []
+        for path, points in geometry:
+            if path.closed:
+                continue
+            line = LineString(points)
+            if not path.notch and not outline.covers(line):
+                # An exterior cut without a notch role might be a partial outline.
+                return None
+            if path.notch and not padded.covers(line):
+                marks.extend((a, b) for a, b in zip(points, points[1:]) if a != b)
+
+        boundary = tuple(padded.exterior.coords)[:-1]
+        triangles = tuple(tuple(_hull((point.x, point.y) for point in triangle))
+                          for triangle in mapbox_earcut_2d(boundary))
+        if (not triangles or any(len(triangle) != 3 for triangle in triangles)
+                or abs(fsum(map(_area_twice, triangles)) - 2 * padded.area) > max(GEOMETRY_EPSILON, 2e-9 * padded.area)):
+            return None
+    except (GEOSException, ValueError):
+        return None
+    return (*triangles, *marks)
+
+
 def _outlines_conflict(first, second, gap, budget):
     if not first.box.expanded(gap).overlaps(second.box):
         return False
@@ -1029,6 +1078,43 @@ def _shift_after_passes(positions, shifts):
             for index, (x, y, angle, length, width) in positions.items()}
 
 
+def _separate_short_groups(positions, page_length, margin, gap, end_limit):
+    """Try small longitudinal shifts so overlapping short parts can fit separate passes."""
+    regular = sorted((x, index) for index, (x, _, _, length, _) in positions.items() if length <= page_length)
+    if not regular:
+        return
+    space = max(margin + PASS_CLEARANCE_PADDING_MM, gap + ROUNDING_ALLOWANCE_MM)
+    span_limit = page_length - margin - PASS_CLEARANCE_PADDING_MM
+    right_edges = {index: x + length for index, (x, _, _, length, _) in positions.items()}
+
+    def splits(start, previous_end, offset, assigned):
+        if start == len(regular):
+            if assigned:
+                yield max(right_edges[index] + shift for index, shift in assigned), assigned
+            return
+        first_x = regular[start][0]
+        shift = max(offset, previous_end + space - first_x)
+        group_end = first_x
+        group = list(assigned)
+        for last in range(start, len(regular)):
+            _, index = regular[last]
+            group_end = max(group_end, right_edges[index])
+            if group_end - first_x > span_limit or group_end + shift >= end_limit:
+                break
+            group.append((index, shift))
+            yield from splits(last + 1, group_end + shift, shift, tuple(group))
+
+    seen = set()
+    for _, ranked in nsmallest(MAX_DETAILED_SPLITS, splits(0, -float("inf"), 0.0, ())):
+        moved = tuple((index, shift) for index, shift in ranked if shift > GEOMETRY_EPSILON)
+        if not moved or moved in seen:
+            continue
+        seen.add(moved)
+        offsets = dict(moved)
+        yield {index: (x + offsets.get(index, 0.0), y, angle, length, width)
+               for index, (x, y, angle, length, width) in positions.items()}
+
+
 def _search_orders(pieces, usable_x, usable_y, gap, consider, *, initial=None):
     """Try alternative placement sequences with a fixed work budget and seed."""
     if len(pieces) < (4 if initial is not None else 6):
@@ -1081,12 +1167,12 @@ def _search_orders(pieces, usable_x, usable_y, gap, consider, *, initial=None):
             del pool[12:]
 
 
-def _placed_contours_clear(parts, source, positions, gap):
-    """Check detailed closed parts and their marks at the input coordinates."""
+def _placed_contours_clear(parts, source, positions, gap, *, rotation_boxes=None):
+    """Check the original closed parts and their marks at the placed coordinates."""
     clearance = max(gap, ROUNDING_ALLOWANCE_MM)
     active = []
     try:
-        for index, (x, y, _, length, width) in sorted(positions.items(), key=lambda item: item[1][0]):
+        for index, (x, y, angle, length, width) in sorted(positions.items(), key=lambda item: item[1][0]):
             part = parts[index]
             closed = [Polygon(source[member].points) for member in part.indices if source[member].closed]
             if not closed or any(not shape.is_valid or shape.area <= GEOMETRY_EPSILON for shape in closed):
@@ -1104,7 +1190,16 @@ def _placed_contours_clear(parts, source, positions, gap):
                         return False
             if notches:
                 occupied = union_all((occupied, *notches))
-            occupied = translate(occupied, xoff=x - part.box.min_x, yoff=y - part.box.min_y)
+            if angle:
+                if rotation_boxes is None:
+                    return False
+                rotated = rotation_boxes[index][angle]
+                cosine, sine = _rotation_components(angle)
+                occupied = translate(occupied, xoff=-part.box.min_x, yoff=-part.box.min_y)
+                occupied = affine_transform(occupied,
+                                            (cosine, -sine, sine, cosine, x - rotated.min_x, y - rotated.min_y))
+            else:
+                occupied = translate(occupied, xoff=x - part.box.min_x, yoff=y - part.box.min_y)
             box = Box(x, y, x + length, y + width)
             active = [(other, shape) for other, shape in active if other.max_x + clearance >= box.min_x]
             search = box.expanded(clearance)
@@ -1446,6 +1541,42 @@ def nest_paths(paths, *, width_mm, gap_mm, margin_mm, rotation, page_length_mm, 
                                                        variants=variants, prefer_larger_angle=prefer_larger_angle)
                     if candidate is not None and _contours_clear(candidate, outline_at, gap):
                         consider(candidate)
+
+        if len(parts) <= MAX_DETAILED_LAYOUT_PARTS:
+            detailed = {}
+            for index, part in enumerate(parts):
+                if index not in outlines:
+                    shape = _detailed_footprint(part, source, hulls[index])
+                    if shape is not None:
+                        detailed[index] = shape
+            if detailed:
+                @lru_cache(maxsize=None)
+                def detailed_at(index, angle):
+                    if index not in detailed:
+                        return footprint(index, angle)
+                    return tuple(transform(index, angle, component) for component in detailed[index])
+
+                def detailed_fits(candidate):
+                    length, cuts, fits = page_layout(candidate)
+                    return (fits and length < best[0][1] - GEOMETRY_EPSILON
+                            and (material_length is None or length + margin <= material_length + GEOMETRY_EPSILON)
+                            and not _pass_clearance_shifts(candidate, cuts, start_margin, next_pass_margin)
+                            and _placed_contours_clear(parts, source, candidate, gap, rotation_boxes=rotation_boxes))
+
+                initial = best[1]
+                contour_orders = dict.fromkeys(tuple(sorted(initial, key=order_key)) for order_key in order_keys)
+                for order in contour_orders:
+                    candidate = compact_contour_layout(initial, detailed_at, usable_y, gap, order=order)
+                    if candidate is None:
+                        continue
+                    if detailed_fits(candidate):
+                        consider(candidate)
+                        continue
+                    for separated in _separate_short_groups(candidate, page_length, next_pass_margin, gap,
+                                                             best[0][1] - start_margin):
+                        if detailed_fits(separated):
+                            consider(separated)
+                            break
 
     (priority, _, pages), positions = best
     if priority == 3:

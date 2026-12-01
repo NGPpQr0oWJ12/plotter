@@ -2,10 +2,12 @@ from copy import deepcopy
 from math import cos, dist, isclose, radians, sin
 import unittest
 
+from shapely import LineString, Polygon, union_all
+
 from cut_plan import prepare_cut_plan
 from designer_cad import prepare_design
 from machine import PlotterError
-from nesting import NestingFitError, identify_parts, nest_paths
+from nesting import NestingFitError, _separate_short_groups, identify_parts, nest_paths
 
 
 def contour(points, *, layer="Лекало", closed=True):
@@ -457,12 +459,53 @@ class NestingTests(unittest.TestCase):
         valid = pack([outline, notch, {**rectangle(35, 32, 60, 60), "partNumber": 2}], **options)
         self.assertAlmostEqual(valid["lengthMm"], 102.5)
         self.assertAlmostEqual(valid["placements"][1]["x"] - valid["placements"][0]["x"], 35)
-        invalid = pack([outline, notch, {**rectangle(31, 32, 60, 60), "partNumber": 2}], **options)
-        self.assertGreater(invalid["lengthMm"], valid["lengthMm"])
+        corrected = pack([outline, notch, {**rectangle(31, 32, 60, 60), "partNumber": 2}], **options)
+        corrected_mark = LineString(corrected["paths"][1]["points"])
+        corrected_neighbor = Polygon(corrected["paths"][2]["points"])
+        self.assertGreaterEqual(corrected_mark.distance(corrected_neighbor), 5)
         narrowed = pack([outline, notch, {**rectangle(35, 50, 60, 60), "partNumber": 2}],
                         **(options | {"width_mm": 112, "margin_mm": 5}))
         self.assertAlmostEqual(narrowed["lengthMm"], 110)
         self.assertLessEqual(max(y for path in narrowed["paths"] for _, y in path["points"]), 106.99)
+
+    def test_dense_concave_parts_with_outside_notches_fit_shorter_roll(self):
+        vertices = [(0, 0), (100, 0), (100, 25), (25, 25), (25, 100), (0, 100)]
+        paths = []
+        for index in range(3):
+            x = index * 400
+            points = [[x + a + (c - a) * step / 30, b + (d - b) * step / 30]
+                      for (a, b), (c, d) in zip(vertices, vertices[1:] + vertices[:1]) for step in range(30)]
+            paths.extend([
+                {**contour(points), "partNumber": 2 * index + 1},
+                {**contour([[x + 1, 50], [x - 4, 50]], closed=False),
+                 "partNumber": 2 * index + 1, "notch": True},
+                {**rectangle(x + 200, 200, 60, 60), "partNumber": 2 * index + 2},
+            ])
+        result = pack(paths, width_mm=110, gap_mm=5, margin_mm=0, page_length_mm=245)
+        self.assertLess(result["lengthMm"], 340)
+        self.assertEqual((result["pageCount"], result["rotatedCount"]), (2, 0))
+        self.assertEqual([len(path["points"]) for path in result["paths"]], [180, 2, 4] * 3)
+        shapes = []
+        for placement in result["placements"]:
+            occupied = union_all([Polygon(result["paths"][index]["points"]) if paths[index]["closed"]
+                                  else LineString(result["paths"][index]["points"]) for index in placement["indices"]])
+            self.assertTrue(all(occupied.distance(other) >= 5 for other in shapes))
+            shapes.append(occupied)
+        plan = prepare_cut_plan({"paths": result["paths"], "materialWidthMm": 110, "materialMarginMm": 0},
+                                250, 110, .12, roll_pass_length_mm=245)
+        self.assertEqual((plan["issues"], plan["seams"], len(plan["pages"])), ([], [], 2))
+
+    def test_separating_short_parts_keeps_a_long_piece_and_avoids_new_seams(self):
+        positions = {0: (0, 0, 0, 400, 10), 1: (0, 20, 0, 100, 40), 2: (76, 65, 0, 100, 40)}
+        [separated] = list(_separate_short_groups(positions, 115, 5, 5, 410))
+        self.assertEqual((separated[0], separated[1]), (positions[0], positions[1]))
+        self.assertAlmostEqual(separated[2][0], 105.003)
+        self.assertEqual(separated[2][1:], positions[2][1:])
+        paths = [rectangle(x + 5, y, length, width) for x, y, _, length, width in separated.values()]
+        plan = prepare_cut_plan({"paths": paths, "materialWidthMm": 115, "materialMarginMm": 5},
+                                120, 115, .12, roll_pass_length_mm=115)
+        self.assertEqual(plan["issues"], [])
+        self.assertEqual({seam["index"] for seam in plan["seams"]}, {0})
 
     def test_concave_layout_falls_back_for_unrecovered_or_invalid_outlines(self):
         points = [[0, 0], [100, 0], [100, 25], [25, 25], [25, 100], [0, 100]]
