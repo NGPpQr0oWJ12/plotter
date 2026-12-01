@@ -1,6 +1,7 @@
 from copy import deepcopy
 from math import cos, dist, isclose, radians, sin
 import unittest
+from unittest.mock import patch
 
 from shapely import LineString, Polygon, union_all
 
@@ -471,7 +472,7 @@ class NestingTests(unittest.TestCase):
     def test_dense_concave_parts_with_outside_notches_fit_shorter_roll(self):
         vertices = [(0, 0), (100, 0), (100, 25), (25, 25), (25, 100), (0, 100)]
         paths = []
-        for index in range(3):
+        for index in range(25):
             x = index * 400
             points = [[x + a + (c - a) * step / 30, b + (d - b) * step / 30]
                       for (a, b), (c, d) in zip(vertices, vertices[1:] + vertices[:1]) for step in range(30)]
@@ -481,19 +482,31 @@ class NestingTests(unittest.TestCase):
                  "partNumber": 2 * index + 1, "notch": True},
                 {**rectangle(x + 200, 200, 60, 60), "partNumber": 2 * index + 2},
             ])
-        result = pack(paths, width_mm=110, gap_mm=5, margin_mm=0, page_length_mm=245)
-        self.assertLess(result["lengthMm"], 340)
-        self.assertEqual((result["pageCount"], result["rotatedCount"]), (2, 0))
-        self.assertEqual([len(path["points"]) for path in result["paths"]], [180, 2, 4] * 3)
-        shapes = []
-        for placement in result["placements"]:
-            occupied = union_all([Polygon(result["paths"][index]["points"]) if paths[index]["closed"]
-                                  else LineString(result["paths"][index]["points"]) for index in placement["indices"]])
-            self.assertTrue(all(occupied.distance(other) >= 5 for other in shapes))
-            shapes.append(occupied)
-        plan = prepare_cut_plan({"paths": result["paths"], "materialWidthMm": 110, "materialMarginMm": 0},
-                                250, 110, .12, roll_pass_length_mm=245)
-        self.assertEqual((plan["issues"], plan["seams"], len(plan["pages"])), ([], [], 2))
+        for pairs, length_limit, passes in ((3, 340, 2), (25, 2650, 13)):
+            with self.subTest(parts=pairs * 2):
+                result = pack(paths[:pairs * 3], width_mm=110, gap_mm=5, margin_mm=0, page_length_mm=245)
+                self.assertLess(result["lengthMm"], length_limit)
+                self.assertEqual((result["partCount"], result["pageCount"], result["rotatedCount"]),
+                                 (pairs * 2, passes, 0))
+                self.assertEqual([len(path["points"]) for path in result["paths"]], [180, 2, 4] * pairs)
+                shapes = []
+                for placement in result["placements"]:
+                    occupied = union_all([Polygon(result["paths"][index]["points"]) if paths[index]["closed"]
+                                          else LineString(result["paths"][index]["points"])
+                                          for index in placement["indices"]])
+                    self.assertTrue(all(occupied.distance(other) >= 5 for other in shapes))
+                    shapes.append(occupied)
+                plan = prepare_cut_plan({"paths": result["paths"], "materialWidthMm": 110, "materialMarginMm": 0},
+                                        250, 110, .12, roll_pass_length_mm=245)
+                self.assertEqual((plan["issues"], plan["seams"], len(plan["pages"])), ([], [], passes))
+
+        with patch("nesting._choose_detailed_footprints", return_value={}):
+            # The full job can reuse one repeat even when its obstacle budget is exhausted.
+            repeated = pack(paths[:27], width_mm=110, gap_mm=5, margin_mm=0, page_length_mm=245)
+        self.assertLess(repeated["lengthMm"], 1050)
+        self.assertEqual((repeated["partCount"], repeated["pageCount"], repeated["rotatedCount"]), (18, 5, 0))
+        self.assertEqual([path["partNumber"] for path in repeated["paths"]],
+                         [path["partNumber"] for path in paths[:27]])
 
     def test_separating_short_parts_keeps_a_long_piece_and_avoids_new_seams(self):
         positions = {0: (0, 0, 0, 400, 10), 1: (0, 20, 0, 100, 40), 2: (76, 65, 0, 100, 40)}

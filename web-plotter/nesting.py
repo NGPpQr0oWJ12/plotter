@@ -1,11 +1,11 @@
 """Deterministic nesting on a roll with section-aware layout selection."""
 
-from bisect import bisect_left, bisect_right
+from bisect import bisect_left, bisect_right, insort
 from collections import defaultdict, deque
 from dataclasses import dataclass
 from functools import lru_cache
 from heapq import nsmallest
-from math import atan2, cos, degrees, dist, fsum, radians, sin
+from math import atan2, cos, degrees, dist, fsum, gcd, radians, sin
 from random import Random
 
 from ezdxf.math.triangulation import mapbox_earcut_2d
@@ -14,7 +14,8 @@ from shapely.affinity import affine_transform, translate
 from shapely.errors import GEOSException
 
 from cad import MAX_ABS_COORDINATE_MM, MAX_ENTITIES, MAX_POINTS, has_notch_role, repair_closed_contours
-from contour_packing import MAX_PARTS as MAX_CONTOUR_PARTS, ROUNDING_ALLOWANCE_MM, compact_contour_layout
+from contour_packing import (MAX_OBSTACLE_EDGES, MAX_PARTS as MAX_CONTOUR_PARTS, ROUNDING_ALLOWANCE_MM,
+                             compact_contour_layout, contour_edge_work)
 from cut_plan import roll_page_boundaries
 from machine import PlotterError, number
 from rect_packing import MAX_PARTITION_PARTS, max_rects_layout, partition_layout
@@ -41,7 +42,8 @@ PASS_CLEARANCE_PADDING_MM = 0.003
 MAX_CONTOUR_POINTS = 128
 MAX_CLEARANCE_TESTS = 200_000
 MAX_CONTOUR_ROTATION_PARTS = 20
-MAX_DETAILED_LAYOUT_PARTS = 16
+MAX_DETAILED_LAYOUT_PARTS = 50
+MAX_EXACT_SPLIT_PARTS = 16
 MAX_DETAILED_PART_POINTS = 512
 MAX_DETAILED_SPLITS = 16
 DETAILED_OUTLINE_TOLERANCE_MM = 0.5
@@ -745,6 +747,66 @@ def _detailed_footprint(part, paths, hull):
     return (*triangles, *marks)
 
 
+def _choose_detailed_footprints(hulls, candidates):
+    """Spend the existing obstacle budget on the largest recesses first."""
+    footprints = [(hull,) for hull in hulls]
+    selected = {}
+    recesses = {index: _area_twice(hulls[index]) - fsum(_area_twice(piece) for piece in footprint)
+                for index, footprint in candidates.items()}
+
+    for index in sorted(recesses, key=lambda index: (-recesses[index], index)):
+        if recesses[index] <= 0:
+            break
+        detailed = candidates[index]
+        footprints[index] = detailed
+        if contour_edge_work(footprints) <= MAX_OBSTACLE_EDGES:
+            selected[index] = detailed
+        else:
+            footprints[index] = (hulls[index],)
+    return selected
+
+
+def _repeated_layout(parts, source, paths, rotation_boxes, start_margin, gap, settings):
+    """Lay out one complete repeat of a small set, then place the other copies."""
+    groups = defaultdict(list)
+    for index, part in enumerate(parts):
+        x, y = part.box.min_x, part.box.min_y
+        signature = tuple((source[member].closed, source[member].notch,
+                           tuple((round(u - x, 6), round(v - y, 6)) for u, v in source[member].points))
+                          for member in part.indices)
+        groups[part.rotation, signature].append(index)
+
+    copies = gcd(*(len(group) for group in groups.values()))
+    if copies <= 1 or not 2 <= len(parts) // copies <= MAX_EXACT_SPLIT_PARTS:
+        return None
+    # A shape may already occur several times in each repeat.
+    templates = sorted(group[slot::len(group) // copies] for group in groups.values()
+                       for slot in range(len(group) // copies))
+    prototype = [{**paths[member], "partNumber": index + 1}
+                 for index, group in enumerate(templates) for member in parts[group[0]].indices]
+    try:
+        template = nest_paths(prototype, **settings)
+    except PlotterError:
+        return None
+
+    margin = settings["margin_mm"]
+    space = max(gap + ROUNDING_ALLOWANCE_MM, settings["next_pass_margin_mm"] + PASS_CLEARANCE_PADDING_MM)
+    stride = template["lengthMm"] - start_margin - margin + space
+    positions = {}
+    for placement in template["placements"]:
+        angle = placement["angle"]
+        for copy, index in enumerate(templates[placement["partNumber"] - 1]):
+            boxes = rotation_boxes[index]
+            if angle not in boxes:
+                if len(boxes) == 1:
+                    return None
+                boxes[angle] = _bounds(_project(_part_hull(parts[index], source), *_rotation_components(angle)))
+            box = boxes[angle]
+            positions[index] = (placement["x"] - start_margin + copy * stride, placement["y"] - margin,
+                                angle, box.length, box.width)
+    return positions
+
+
 def _outlines_conflict(first, second, gap, budget):
     if not first.box.expanded(gap).overlaps(second.box):
         return False
@@ -1087,26 +1149,46 @@ def _separate_short_groups(positions, page_length, margin, gap, end_limit):
     span_limit = page_length - margin - PASS_CLEARANCE_PADDING_MM
     right_edges = {index: x + length for index, (x, _, _, length, _) in positions.items()}
 
-    def splits(start, previous_end, offset, assigned):
-        if start == len(regular):
-            if assigned:
-                yield max(right_edges[index] + shift for index, shift in assigned), assigned
-            return
+    def groups(start, previous_end, offset):
         first_x = regular[start][0]
         shift = max(offset, previous_end + space - first_x)
         group_end = first_x
-        group = list(assigned)
         for last in range(start, len(regular)):
             _, index = regular[last]
             group_end = max(group_end, right_edges[index])
             if group_end - first_x > span_limit or group_end + shift >= end_limit:
                 break
-            group.append((index, shift))
-            yield from splits(last + 1, group_end + shift, shift, tuple(group))
+            yield last + 1, group_end + shift, shift
 
+    def splits(start, previous_end, offset, assigned):
+        if start == len(regular):
+            yield previous_end, assigned
+            return
+        for end, end_x, shift in groups(start, previous_end, offset):
+            group = tuple((index, shift) for _, index in regular[start:end])
+            yield from splits(end, end_x, shift, (*assigned, *group))
+
+    def bounded_splits():
+        # At each prefix, keep only the earliest finishing distinct placements.
+        # A later group starts after this end and inherits at least this shift.
+        prefixes = [[] for _ in range(len(regular) + 1)]
+        prefixes[0].append((-float("inf"), 0.0, ()))
+        for start, states in enumerate(prefixes[:-1]):
+            for previous_end, offset, assigned in states:
+                for end, end_x, shift in groups(start, previous_end, offset):
+                    group = tuple((index, shift) for _, index in regular[start:end])
+                    candidate = (end_x, shift, (*assigned, *group))
+                    best = prefixes[end]
+                    if (len(best) < MAX_DETAILED_SPLITS or candidate < best[-1]) and candidate not in best:
+                        insort(best, candidate)
+                        del best[MAX_DETAILED_SPLITS:]
+        return [(end_x, assigned) for end_x, _, assigned in prefixes[-1]]
+
+    ranked = (nsmallest(MAX_DETAILED_SPLITS, splits(0, -float("inf"), 0.0, ()))
+              if len(positions) <= MAX_EXACT_SPLIT_PARTS else bounded_splits())
     seen = set()
-    for _, ranked in nsmallest(MAX_DETAILED_SPLITS, splits(0, -float("inf"), 0.0, ())):
-        moved = tuple((index, shift) for index, shift in ranked if shift > GEOMETRY_EPSILON)
+    for _, assigned in ranked:
+        moved = tuple((index, shift) for index, shift in assigned if shift > GEOMETRY_EPSILON)
         if not moved or moved in seen:
             continue
         seen.add(moved)
@@ -1550,21 +1632,26 @@ def nest_paths(paths, *, width_mm, gap_mm, margin_mm, rotation, page_length_mm, 
                     if shape is not None:
                         detailed[index] = shape
             if detailed:
+                large_job = len(parts) > MAX_EXACT_SPLIT_PARTS
+                if large_job:
+                    detailed = _choose_detailed_footprints(hulls, detailed | triangles)
+
                 @lru_cache(maxsize=None)
                 def detailed_at(index, angle):
-                    if index not in detailed:
-                        return footprint(index, angle)
-                    return tuple(transform(index, angle, component) for component in detailed[index])
+                    if index in detailed:
+                        return tuple(transform(index, angle, component) for component in detailed[index])
+                    return (hull_at(index, angle),) if large_job else footprint(index, angle)
 
                 def detailed_fits(candidate):
                     length, cuts, fits = page_layout(candidate)
                     return (fits and length < best[0][1] - GEOMETRY_EPSILON
                             and (material_length is None or length + margin <= material_length + GEOMETRY_EPSILON)
+                            and all(y + width <= usable_y + GEOMETRY_EPSILON for _, y, _, _, width in candidate.values())
                             and not _pass_clearance_shifts(candidate, cuts, start_margin, next_pass_margin)
                             and _placed_contours_clear(parts, source, candidate, gap, rotation_boxes=rotation_boxes))
 
                 initial = best[1]
-                contour_orders = dict.fromkeys(tuple(sorted(initial, key=order_key)) for order_key in order_keys)
+                contour_orders = dict.fromkeys(tuple(sorted(initial, key=key)) for key in order_keys) if detailed else ()
                 for order in contour_orders:
                     candidate = compact_contour_layout(initial, detailed_at, usable_y, gap, order=order)
                     if candidate is None:
@@ -1577,6 +1664,13 @@ def nest_paths(paths, *, width_mm, gap_mm, margin_mm, rotation, page_length_mm, 
                         if detailed_fits(separated):
                             consider(separated)
                             break
+
+                if large_job:
+                    settings = dict(width_mm=width, gap_mm=spacing, margin_mm=margin, rotation=rotation,
+                                    page_length_mm=page_length, next_pass_margin_mm=next_pass_margin)
+                    repeated = _repeated_layout(parts, source, paths, rotation_boxes, start_margin, gap, settings)
+                    if repeated is not None and detailed_fits(repeated):
+                        consider(repeated)
 
     (priority, _, pages), positions = best
     if priority == 3:
