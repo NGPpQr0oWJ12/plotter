@@ -1437,6 +1437,46 @@ class DesignerCadTests(unittest.TestCase):
         result = edit_design([square(), edge, mark], "notch-depth-all", {"depth": 5})
         self.assertEqual(result["entities"][-1], {**mark, "end": [8, -5.06]})
 
+    def test_notch_depth_changes_only_selected_converted_marks(self):
+        parent = square()
+        shared_edge = line("open", [2, 0], [18, 0])
+        other = {**line("other", [5, 0], [5, 2]), "notch": True, "parentId": parent["id"]}
+        first = line("first", [8, 0], [8, 2])
+        second = line("second", [12, 0], [12, 2])
+        converted = edit_design([parent, shared_edge, other, first, second], "notch-convert",
+                                {"ids": ["first", "second"]})["entities"]
+        self.assertTrue(all("parentId" not in mark for mark in converted[-2:]))
+
+        result = edit_design(converted, "notch-depth-all", {"ids": ["first", "second"], "depth": 5})
+
+        self.assertEqual(result["entities"][:3], converted[:3])
+        self.assertEqual(result["selectedIds"], ["first", "second"])
+        self.assertFalse(result["warnings"])
+        for mark, x in zip(result["entities"][-2:], (8, 12)):
+            self.assertEqual((mark["start"], mark["end"], mark["parentId"]), ([x, -4], [x, 1], parent["id"]))
+        for ids in ([], ["first", "first"], ["open"], ["missing"]):
+            with self.assertRaises(CadDesignError):
+                edit_design(converted, "notch-depth-all", {"ids": ids, "depth": 5})
+
+    def test_notch_depth_reports_ambiguous_selected_mark_and_resizes_the_rest(self):
+        parent = square()
+        duplicate = {**parent, "id": "duplicate"}
+        mark = {**line("ambiguous", [8, 0], [8, 2]), "notch": True}
+        free = {**line("free", [50, 0], [50, 2]), "notch": True}
+        entities = [parent, duplicate, mark, free]
+
+        result = edit_design(entities, "notch-depth-all", {"ids": ["ambiguous", "free"], "depth": 5})
+
+        self.assertTrue(result["changed"])
+        self.assertEqual(result["entities"][:3], entities[:3])
+        self.assertEqual(result["entities"][-1], {**free, "end": [50, 5]})
+        self.assertEqual(result["selectedIds"], ["free"])
+        self.assertEqual(result["warnings"], ["Пропущено надсечек с неоднозначной привязкой: 1."])
+        skipped = edit_design(entities, "notch-depth-all", {"ids": ["ambiguous"], "depth": 5})
+        self.assertFalse(skipped["changed"])
+        self.assertEqual(skipped["entities"], entities)
+        self.assertEqual(skipped["warnings"], result["warnings"])
+
     def test_ambiguous_or_floating_unbound_notch_requires_explicit_attachment(self):
         mark = {**line("imported", [10, 0.02], [10, 2]), "notch": True}
         duplicate = {**square(), "id": "other"}

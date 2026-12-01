@@ -756,7 +756,7 @@ const TOOL_PARAMETERS = {
   notch: ["Надсечка", "Глубина, мм", "Выбрать кромку", "5"],
   "notch-series": ["Серия надсечек", "Глубина, мм", "Выбрать кромку", "5"],
   "notch-edit": ["Изменить надсечку", "Глубина, мм", "Изменить глубину"],
-  "notch-depth-all": ["Глубина всех надсечек", "Глубина, мм", "Применить ко всем"],
+  "notch-depth-all": ["Глубина выделенных надсечек", "Глубина, мм", "Применить"],
   fillet: ["Сопряжение", "Радиус, мм", "Скруглить"],
   scale: ["Масштабирование", "", "Применить"],
   "insert-points": ["Добавить несколько точек", "Число точек на выбранном участке", "Добавить точки"],
@@ -886,7 +886,7 @@ const markup = `
         <span class="cad-tool-caption">Надсечки</span>
         ${toolButtons(Object.fromEntries(Object.entries(EDIT).filter(([key]) => key.startsWith("notch"))))}
         ${iconButton("notch-convert", "Преобразовать линии в надсечки", "action", "Преобразовать выделенные прямые отрезки в надсечки")}
-        ${iconButton("notch-depth-all", "Глубина всех надсечек", "action", "Задать глубину всем надсечкам чертежа")}
+        ${iconButton("notch-depth-all", "Изменить глубину надсечек", "action", "Задать глубину выделенным надсечкам")}
       </div>
       <div class="cad-tool-group" role="group" aria-label="История и вид">
         <span class="cad-tool-caption" aria-hidden="true">История и вид</span>
@@ -2066,7 +2066,7 @@ export function mountCadEditor(container, { document: draft, onBack, onSaveDocum
     }
     actions["notch-convert"].disabled = tool !== "select" || running || active || !selectedNotchLines(outlines).length;
     actions.fillet.disabled = tool !== "select" || running || active || !filletSelection(outlines);
-    actions["notch-depth-all"].disabled = running || active || !current.entities.some(isCutNotch);
+    actions["notch-depth-all"].disabled = tool !== "select" || running || active || !items.some(isCutNotch);
     const canUngroup = tool === "select" && units.groups.size > 0;
     actions.join.hidden = canUngroup && !canGroup;
     actions.ungroup.hidden = !canUngroup;
@@ -5247,8 +5247,8 @@ export function mountCadEditor(container, { document: draft, onBack, onSaveDocum
         log([message, ...warnings].join(" "));
       } else if (operation === "notch-depth-all") {
         if (changed) commit(entities);
-        const message = changed ? "Глубина всех надсечек изменена." : "У всех надсечек уже задана эта глубина.";
-        log([message, ...warnings].join(" "));
+        const message = changed ? "Глубина выделенных надсечек изменена." : "У выделенных надсечек уже задана эта глубина.";
+        log(!changed && warnings.length ? warnings.join(" ") : [message, ...warnings].join(" "));
       } else if (operation === "trim-quick") {
         if (changed) commit(entities, { warnings: [...current.warnings, ...warnings], ids: [] });
         else if (warnings.length) log(warnings[0]?.message || String(warnings[0]));
@@ -6761,8 +6761,13 @@ export function mountCadEditor(container, { document: draft, onBack, onSaveDocum
         parameterError("Введите положительную глубину надсечки.");
         return;
       }
+      const ids = selectedEntities().filter(isCutNotch).map(entity => entity.id);
+      if (!ids.length) {
+        parameterError("Выделите одну или несколько надсечек.");
+        return;
+      }
       closeParameters();
-      void editOnServer("notch-depth-all", { depth: value });
+      void editOnServer("notch-depth-all", { depth: value, ids });
       return;
     }
     if (insertPointsTarget) {

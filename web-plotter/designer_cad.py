@@ -33,6 +33,10 @@ class CadDesignError(ValueError):
     """The drawing or requested edit cannot be represented in the designer."""
 
 
+class _AmbiguousNotchAttachment(CadDesignError):
+    """The geometry does not identify a single attachment for this notch."""
+
+
 class _RepairConflict(CadDesignError):
     def __init__(self, message, diagnostics):
         super().__init__(message)
@@ -1140,7 +1144,7 @@ def _notch_boundary_contacts(points, edges, tree, *, tolerance=NOTCH_SNAP_TOLERA
         for index in tree.query(line):
             edge = edges[index]
             if edge.center is None and tree.geometries[index].intersection(line).length > POINT_EPSILON_MM:
-                raise CadDesignError("Насечка совпадает с участком контура. Укажите другую точку.")
+                raise _AmbiguousNotchAttachment("Насечка совпадает с участком контура. Укажите другую точку.")
             exact.extend((0.0, edge.at(position)) for position in _quick_trim_crossings(edge, stroke))
     if exact:
         return exact
@@ -1163,7 +1167,7 @@ def _unique_notch_contact(matches):
     closest = min(matches, key=lambda match: match[0])
     if any(abs(gap - closest[0]) <= POINT_EPSILON_MM and math.dist(point, closest[1]) > POINT_EPSILON_MM
            for gap, point in matches):
-        raise CadDesignError("Насечка примыкает к нескольким сторонам. Укажите контур и точку явно.")
+        raise _AmbiguousNotchAttachment("Насечка примыкает к нескольким сторонам. Укажите контур и точку явно.")
     return closest
 
 
@@ -1176,7 +1180,7 @@ def _notch_index_candidates(index, points):
     return [contours[position] for position in tree.query(box(x0 - tol, y0 - tol, x1 + tol, y1 + tol))]
 
 
-def _nearest_notch_owner(candidates, points):
+def _nearest_notch_owner(candidates, points, *, allow_shared_anchor=False):
     matches = []
     for contour in candidates:
         contact = contour.contact(points)
@@ -1186,8 +1190,16 @@ def _nearest_notch_owner(candidates, points):
     if not matches:
         return None
     closest = min(matches, key=lambda match: match[0])
-    if sum(gap <= closest[0] + POINT_EPSILON_MM for gap, _, _ in matches) > 1:
-        raise CadDesignError("Насечка примыкает к нескольким контурам. Укажите контур и точку явно.")
+    tied = [match for match in matches if match[0] <= closest[0] + POINT_EPSILON_MM]
+    if len(tied) > 1:
+        same_anchor = allow_shared_anchor and all(
+            math.dist(anchor, closest[2]) <= POINT_EPSILON_MM for _, _, anchor in tied
+        )
+        closed = [match for match in tied if match[1].closed]
+        if not same_anchor or len(closed) > 1:
+            raise _AmbiguousNotchAttachment("Насечка примыкает к нескольким контурам. Укажите контур и точку явно.")
+        if closed:
+            closest = closed[0]
     _, contour, anchor = closest
     contour.require_simple()
     return contour, anchor
@@ -1368,7 +1380,19 @@ def _convert_notch(entities, by_id, options):
 
 def _resize_all_notches(entities, options):
     depth = _positive(options.get("depth"), "Глубина")
-    marks = [entity for entity in entities if _is_cut_notch(entity)]
+    all_marks = [entity for entity in entities if _is_cut_notch(entity)]
+    marks = all_marks
+    if "ids" in options:
+        ids = options["ids"]
+        if not isinstance(ids, list) or not 1 <= len(ids) <= MAX_ENTITIES:
+            raise CadDesignError("Выберите одну или несколько надсечек.")
+        ids = [_text(value, "идентификатор надсечки", 128) for value in ids]
+        if len(set(ids)) != len(ids):
+            raise CadDesignError("Выбранные объекты повторяются.")
+        marks_by_id = {entity["id"]: entity for entity in all_marks}
+        if any(identifier not in marks_by_id for identifier in ids):
+            raise CadDesignError("Выберите существующие надсечки.")
+        marks = [marks_by_id[identifier] for identifier in ids]
     if not marks:
         return entities, [], [], False
     by_id = {entity["id"]: entity for entity in entities}
@@ -1378,6 +1402,7 @@ def _resize_all_notches(entities, options):
     changed_groups = defaultdict(list)
     tolerance = NOTCH_BIND_TOLERANCE_MM + POINT_EPSILON_MM
     replacements = {}
+    skipped = 0
     for entity in marks:
         points = _notch_stroke(entity)
         direction = _notch_direction(points)
@@ -1393,7 +1418,11 @@ def _resize_all_notches(entities, options):
                 raise CadDesignError("Не найден соседний край насечки. Укажите контур и точку на нём.")
         else:
             candidates = _notch_index_candidates(index.get(_notch_scope(entity)), sampled)
-            match = _nearest_notch_owner(candidates, sampled)
+            try:
+                match = _nearest_notch_owner(candidates, sampled, allow_shared_anchor=True)
+            except _AmbiguousNotchAttachment:
+                skipped += 1
+                continue
         if match is not None and match[0].closed:
             contour, anchor = match
             shape = _keep_notch_identity(contour.build(contour.project(anchor), depth, direction=direction), entity)
@@ -1417,14 +1446,15 @@ def _resize_all_notches(entities, options):
             if match is not None and match[0].contact(_path(shape)["points"]) is None:
                 raise CadDesignError("Насечка потеряет привязку к контуру. Укажите другую глубину.")
         replacements[entity["id"]] = shape
+    warnings = [f"Пропущено надсечек с неоднозначной привязкой: {skipped}."] if skipped else []
     if not replacements:
-        return entities, [], [], False
+        return entities, [], warnings, False
     for parent_id, shapes in changed_groups.items():
-        siblings = [entity for entity in marks if entity.get("parentId") == parent_id
+        siblings = [entity for entity in all_marks if entity.get("parentId") == parent_id
                     and entity["id"] not in replacements]
         _check_notch_spacing(shapes, siblings, by_id[parent_id])
     result = [replacements.get(entity["id"], entity) for entity in entities]
-    return result, list(replacements.values()), [], True
+    return result, list(replacements.values()), warnings, True
 
 
 def _translate_notch(entity, old_anchor, new_anchor, target):
