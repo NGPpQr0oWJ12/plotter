@@ -7211,7 +7211,7 @@ export function mountCadEditor(container, { document: draft, onBack, onSaveDocum
     void requestCadProjection();
   }
   const autosaveTimer = window.setInterval(() => {
-    if (!container.isConnected || patternWorkspace?.isVisible() || pairing || actions.save.disabled
+    if (patternWorkspace?.isVisible() || pairing || actions.save.disabled
         || historyBusy() || root.querySelector("dialog[open]") || !fields.name.value.trim() || !hasDocumentChanges()) return;
     void saveDocument(true);
   }, 60_000);
