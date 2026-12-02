@@ -6767,9 +6767,10 @@ function layoutPartEntities(paths) {
 async function openLayoutPart(part) {
   if (!part || !workplaces || openingLayoutPart || !canCorrectLayoutPart()) return;
   openingLayoutPart = true;
-  const originalPaths = placed;
+  let originalPaths = placed;
   const originalCut = managedCut;
   const originals = part.indices.map(index => originalPaths[index]);
+  let partIndices = part.indices;
   const layout = $("layout-workplace");
   const blocked = () => busy() || drawingLocked() || live.stopAvailable || currentUpload || xiaoHandoff
     || activeRun?.state === "transferring";
@@ -6786,6 +6787,8 @@ async function openLayoutPart(part) {
     layout.hidden = true;
     renderControls();
     const name = `${partNumberLabel(part)} · ${part.name || "Деталь"}`;
+    const sourceExcluded = part.indices.map(index => excluded.has(index));
+    const allExcluded = sourceExcluded.every(Boolean);
     workplaces.openLayoutPart({ name, entities: layoutPartEntities(originals) }, {
       onBack() {
         layout.hidden = false;
@@ -6793,15 +6796,14 @@ async function openLayoutPart(part) {
         renderControls();
         svg.focus({ preventScroll: true });
       },
-      async onSaveDocument({ entities }) {
+      async onSaveDocument({ entities }, { automatic }) {
         validateContext();
         const result = await getJson("/api/cad/paths", jsonRequest({ entities }, AbortSignal.timeout(30_000)));
         validateContext();
         if (!result.paths.some(path => !path.notch)) {
           throw new Error(`${name}: оставьте хотя бы один контур реза.`);
         }
-        const indices = new Set(part.indices);
-        const allExcluded = part.indices.every(index => excluded.has(index));
+        const indices = new Set(partIndices);
         const replacement = result.paths.map((path, index) => ({
           path: {
             ...path, notch: Boolean(path.notch), partNumber: part.number,
@@ -6813,14 +6815,14 @@ async function openLayoutPart(part) {
           },
           excluded: allExcluded || Boolean(result.sourceIds?.[index]?.length && result.sourceIds[index].every(id => {
             const sourceIndex = /^layout-(\d+)$/.exec(id)?.[1];
-            return sourceIndex !== undefined && excluded.has(part.indices[Number(sourceIndex)]);
+            return sourceIndex !== undefined && sourceExcluded[Number(sourceIndex)];
           })),
         }));
         const next = [];
         const nextExcluded = new Set();
         const nextSelection = new Set();
         for (const [index, path] of placed.entries()) {
-          if (index === part.indices[0]) {
+          if (index === partIndices[0]) {
             for (const item of replacement) {
               nextSelection.add(next.length);
               if (item.excluded) nextExcluded.add(next.length);
@@ -6843,11 +6845,13 @@ async function openLayoutPart(part) {
         workspaceRevision = response.revision;
         updateManagedCutMetadata(response);
         placed = next;
+        originalPaths = next;
+        partIndices = [...nextSelection];
         excluded = nextExcluded;
         selection = nextSelection;
         setSaveError();
         updateDrawing({ save: false });
-        return { closeEditor: true };
+        return { closeEditor: !automatic };
       },
     });
   } catch (error) {

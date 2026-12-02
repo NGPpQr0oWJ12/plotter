@@ -2709,11 +2709,12 @@ export function mountWorkplaces({ request, navigateLayout, addRegisteredParts, f
       return record;
     }
 
-    function saveDocument(value) {
+    function saveDocument(value, { automatic }) {
       if (record?.kind === "part") return persistDocument(value, record.parent);
+      const remembered = find(cadDrawingFolder);
+      const defaultFolder = remembered?.kind === "folder" ? remembered.id : null;
+      if (automatic) return persistDocument(value, record ? record.parent : defaultFolder);
       return new Promise(resolve => {
-        const remembered = find(cadDrawingFolder);
-        const defaultFolder = remembered?.kind === "folder" ? remembered.id : null;
         let folder = record ? record.parent : defaultFolder;
         const moveNotice = el("p", "Главный чертёж будет перемещён в выбранную папку.", "workplace-form-note");
         moveNotice.hidden = true;

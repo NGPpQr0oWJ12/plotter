@@ -1436,6 +1436,11 @@ export function mountCadEditor(container, { document: draft, onBack, onSaveDocum
     return existingPart && Object.entries(partLegend()).some(([name, value]) => value !== savedLegend[name]);
   }
 
+  function hasDocumentChanges() {
+    return saved !== current || savedName !== fields.name.value.trim() || model3d !== savedModel3d
+      || (mainDrawing && savedDrawingDeveloper !== fields["drawing-developer"].value.trim()) || legendChanged();
+  }
+
   function geometry(entity) {
     let cached = geometryCache.get(entity);
     if (!cached) {
@@ -6468,16 +6473,8 @@ export function mountCadEditor(container, { document: draft, onBack, onSaveDocum
     updateWarnings(current.warnings);
   }
 
-  const actionHandlers = {
-    "linked-pattern": openLinkedPattern,
-    back: () => { if (!running && !patternWorkspace?.busy()) onBack(); },
-    tools: () => showTools(toolsPanel.hidden),
-    ...Object.fromEntries(Object.keys(MIRROR_MODES).map(mode => [`mirror-${mode}`, () => chooseMirrorMode(mode)])),
-    "mirror-cancel": () => choose("select"),
-    "cancel-parameters": cancelParameters,
-    "relocate-notch": () => submitParameters(true),
-    import: () => fields.file.click(),
-    save: () => perform(async () => {
+  function saveDocument(automatic = false) {
+    return perform(async () => {
       await reverseEdit;
       if (patternWorkspace?.busy()) throw new Error("Дождитесь окончания операции в 3D.");
       await projectionRequest;
@@ -6499,7 +6496,7 @@ export function mountCadEditor(container, { document: draft, onBack, onSaveDocum
         ...(checkSewing ? { pattern: { ...pattern, checkSewing: true } } : {}),
         ...(legend ? { partLegend: { ...legend, employeeComments: "" } } : {}),
         ...(mainDrawing ? { developer } : {}),
-        ...(sketchupDesign && savedAttachment ? { model3d: savedAttachment } : {}) });
+        ...(sketchupDesign && savedAttachment ? { model3d: savedAttachment } : {}) }, { automatic });
       if (lifecycle.signal.aborted || result === false) return;
       if (existingPart && Array.isArray(result?.entities)) {
         adoptSavedPart(savedDrawing, result);
@@ -6514,11 +6511,24 @@ export function mountCadEditor(container, { document: draft, onBack, onSaveDocum
       saved = existingPart ? current : savedDrawing;
       savedName = name;
       savedModel3d = savedAttachment;
-      fields.name.value = name;
-      log(layoutPart ? "Деталь обновлена в раскладке." : existingPart ? "Изменения детали сохранены в реестре."
+      if (fields.name.value.trim() === name) fields.name.value = name;
+      log(automatic ? "Изменения сохранены автоматически."
+        : layoutPart ? "Деталь обновлена в раскладке." : existingPart ? "Изменения детали сохранены в реестре."
         : mainDrawing ? "Главный чертёж сохранён." : "Чертёж сохранён.");
       if (result?.closeEditor) await onBack();
-    }),
+    });
+  }
+
+  const actionHandlers = {
+    "linked-pattern": openLinkedPattern,
+    back: () => { if (!running && !patternWorkspace?.busy()) onBack(); },
+    tools: () => showTools(toolsPanel.hidden),
+    ...Object.fromEntries(Object.keys(MIRROR_MODES).map(mode => [`mirror-${mode}`, () => chooseMirrorMode(mode)])),
+    "mirror-cancel": () => choose("select"),
+    "cancel-parameters": cancelParameters,
+    "relocate-notch": () => submitParameters(true),
+    import: () => fields.file.click(),
+    save: () => saveDocument(),
     part: () => perform(async () => {
       const included = familyIds([...selected, ...selectedEdges.keys()]);
       const patternIds = new Set(current.entities.filter(entity => included.has(entity.id) &&
@@ -6691,7 +6701,7 @@ export function mountCadEditor(container, { document: draft, onBack, onSaveDocum
       id, label: id === "close-outline" ? "Соединить / Разъединить"
         : control.getAttribute("aria-label") || control.textContent.trim() || "Режущий / вспомогательный контур",
       defaultKey: defaultKeys[id],
-      builtInKeys: { undo: ["Ctrl+Z"], redo: ["Ctrl+Y", "Ctrl+Shift+Z"] }[id],
+      builtInKeys: { save: ["Ctrl+S"], undo: ["Ctrl+Z"], redo: ["Ctrl+Y", "Ctrl+Shift+Z"] }[id],
     })), { id: "copy", label: "Копировать в буфер", builtInKeys: ["Ctrl+C"] },
     { id: "paste", label: "Вставить из буфера", builtInKeys: ["Ctrl+V"] },
     { id: "last-tool", label: "Выбор последнего инструмента", defaultKey: "Space" }],
@@ -6938,12 +6948,19 @@ export function mountCadEditor(container, { document: draft, onBack, onSaveDocum
     if (event.key === "Alt") redrawOrthogonal(event.shiftKey, false);
   }, listener);
   root.addEventListener("keydown", event => {
-    if (pairing || patternWorkspace?.isVisible() || event.defaultPrevented || event.altKey || event.isComposing || !(event.ctrlKey || event.metaKey)
+    if (patternWorkspace?.isVisible() || event.defaultPrevented || event.altKey || event.isComposing || !(event.ctrlKey || event.metaKey)
         || root.querySelector("dialog[open]") || !container.getClientRects().length) return;
     const target = event.target;
     if (!container.contains(target)) return;
+    const key = /^Key[CSVYZ]$/.test(event.code) ? event.code.at(-1).toLowerCase() : event.key.toLowerCase();
+    if (key === "s" && !event.shiftKey) {
+      event.preventDefault();
+      event.stopPropagation();
+      if (!event.repeat && !pairing) actions.save.click();
+      return;
+    }
+    if (pairing) return;
     if (target.closest?.("input, textarea, select, [role=textbox]") || target.isContentEditable) return;
-    const key = /^Key[CVYZ]$/.test(event.code) ? event.code.at(-1).toLowerCase() : event.key.toLowerCase();
     if (!event.shiftKey && (key === "c" || key === "v")) {
       if (event.repeat || !(key === "c" ? copyClipboard() : beginPaste())) return;
       event.preventDefault();
@@ -7193,14 +7210,18 @@ export function mountCadEditor(container, { document: draft, onBack, onSaveDocum
   if (sketchupDesign && model3d && (model3d.state?.panels?.length || Object.keys(model3d.state?.cadLinks || {}).length)) {
     void requestCadProjection();
   }
+  const autosaveTimer = window.setInterval(() => {
+    if (patternWorkspace?.isVisible() || pairing || actions.save.disabled
+        || historyBusy() || root.querySelector("dialog[open]") || !fields.name.value.trim() || !hasDocumentChanges()) return;
+    void saveDocument(true);
+  }, 60_000);
   return {
     setSavedParts,
     setPartPairs,
-    hasUnsavedChanges: () => saved !== current || savedName !== fields.name.value.trim() || model3d !== savedModel3d
-      || (mainDrawing && savedDrawingDeveloper !== fields["drawing-developer"].value.trim())
-      || legendChanged() || Boolean(annotationDraft && fields.annotation.value.trim() !== annotationDraft.text),
+    hasUnsavedChanges: () => hasDocumentChanges() || Boolean(annotationDraft && fields.annotation.value.trim() !== annotationDraft.text),
     isBusy: () => running || savingPairs || Boolean(offsetPreview?.applying) || Boolean(patternWorkspace?.busy()),
     destroy() {
+      window.clearInterval(autosaveTimer);
       stopSavedPartFocus();
       clearPointerMove();
       clearOffset();
