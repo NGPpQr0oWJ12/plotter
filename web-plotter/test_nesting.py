@@ -469,6 +469,55 @@ class NestingTests(unittest.TestCase):
         self.assertAlmostEqual(narrowed["lengthMm"], 110)
         self.assertLessEqual(max(y for path in narrowed["paths"] for _, y in path["points"]), 106.99)
 
+    def test_concave_part_with_a_hole_uses_its_recess_at_600_points(self):
+        # 596 perimeter points and four corners of an internal hole.
+        edge = [(100 * step / 591, 0) for step in range(591)]
+        outline = contour(edge + [(100, 0), (100, 25), (25, 25), (25, 100), (0, 100)])
+        paths = [{**outline, "partNumber": 1}, {**rectangle(6, 60, 8, 8), "partNumber": 1},
+                 {**rectangle(200, 200, 60, 60), "partNumber": 2}]
+        result = pack(paths, width_mm=110, length_mm=110, gap_mm=5, margin_mm=0, page_length_mm=245)
+        self.assertAlmostEqual(result["lengthMm"], 102.5)
+        self.assertEqual([len(path["points"]) for path in result["paths"]], [596, 4, 4])
+        outer, hole, neighbor = [Polygon(path["points"]) for path in result["paths"]]
+        self.assertTrue(outer.contains(hole))
+        self.assertGreaterEqual(outer.distance(neighbor), 5)
+
+    def test_roll_fill_uses_lanes_beside_long_parts_and_keeps_short_parts_whole(self):
+        trim = [(0, 0), (202, 0), (202, 8), (9, 8), (9, 91), (0, 91)]
+        outlines = [contour(trim), contour([(x, 91 - y) for x, y in trim]),
+                    contour([(0, 0), (218, 0), (208, 121), (10, 121)]),
+                    contour([(0, 0), (210, 0), (197, 110), (13, 110)])]
+        outlines.extend(rectangle(0, 0, length, width) for length, width in
+                        [(640, 32), (620, 34), (200, 24), (200, 29), (35, 21), (40, 21)])
+        paths = [{**path, "partNumber": number} for number, path in enumerate(outlines, 1)]
+        result = pack(paths, width_mm=140, gap_mm=2, margin_mm=1, page_length_mm=240, next_pass_margin_mm=1)
+        self.assertLess(result["lengthMm"], 1100)
+        self.assertEqual((result["partCount"], result["pageCount"], result["rotatedCount"]), (10, 5, 0))
+        shapes = []
+        for path in result["paths"]:
+            shape = Polygon(path["points"])
+            self.assertTrue(all(shape.distance(other) >= 2 for other in shapes))
+            shapes.append(shape)
+        plan = prepare_cut_plan({"paths": result["paths"], "materialWidthMm": 140, "materialMarginMm": 1},
+                                250, 140, .12, roll_pass_length_mm=240)
+        self.assertEqual((plan["issues"], len(plan["pages"])), ([], 5))
+        self.assertEqual({seam["index"] for seam in plan["seams"]}, {4, 5})
+
+    def test_dense_concave_pair_keeps_its_fit_when_exact_triangles_exceed_budget(self):
+        corners = [(0, 0), (100, 0), (100, 25), (25, 25), (25, 100), (0, 100)]
+        for subdivisions in (25, 100):
+            with self.subTest(points_per_part=6 * subdivisions):
+                points = [(x + (u - x) * step / subdivisions, y + (v - y) * step / subdivisions)
+                          for (x, y), (u, v) in zip(corners, corners[1:] + corners[:1])
+                          for step in range(subdivisions)]
+                paths = [{**contour(points), "partNumber": 1},
+                         {**contour([(300 + .6 * x, 300 + .6 * y) for x, y in points]), "partNumber": 2}]
+                result = pack(paths, width_mm=110, length_mm=110, gap_mm=5, margin_mm=0, page_length_mm=245)
+                self.assertAlmostEqual(result["lengthMm"], 102.5)
+                self.assertEqual((result["partCount"], result["pageCount"]), (2, 1))
+                first, second = [Polygon(path["points"]) for path in result["paths"]]
+                self.assertGreaterEqual(first.distance(second), 5)
+
     def test_dense_concave_parts_with_outside_notches_fit_shorter_roll(self):
         vertices = [(0, 0), (100, 0), (100, 25), (25, 25), (25, 100), (0, 100)]
         paths = []

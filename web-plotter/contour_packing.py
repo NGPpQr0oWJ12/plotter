@@ -1,7 +1,7 @@
 """Compact a roll layout using convex components and a conservative clearance."""
 
 from bisect import bisect_right
-from math import atan2, sqrt, tau
+from math import atan2, ceil, sqrt, tau
 
 
 MAX_PARTS = 96
@@ -94,11 +94,13 @@ def contour_edge_work(footprints):
 
 
 def compact_contour_layout(positions, footprints, usable_y, gap, *, allow_equal=False,
-                           order=None, variants=None, prefer_larger_angle=False):
+                           order=None, variants=None, prefer_larger_angle=False, upper_edge=None):
     """Return a candidate with at most the original roll length.
 
     Each footprint is a collection of counterclockwise convex components relative
     to the placement origin. The clearance octagon encloses a circle of radius gap.
+    With an edge preference, compare nearby longitudinal positions before
+    choosing the location closest to the designated edge of the material.
     """
     if not 2 <= len(positions) <= MAX_PARTS:
         return None
@@ -149,7 +151,15 @@ def compact_contour_layout(positions, footprints, usable_y, gap, *, allow_equal=
             if len(choices) > MAX_Y_OPTIONS:
                 choices = sorted({clamped_old_y, *(choices[k * (len(choices) - 1) // (MAX_Y_OPTIONS - 1)]
                                                    for k in range(MAX_Y_OPTIONS))})
-            x, y = min((_leftmost_x(obstacles, y), y) for y in choices)
+            locations = ((_leftmost_x(obstacles, y), y) for y in choices)
+            if upper_edge is None:
+                x, y = min(locations)
+            else:
+                prefer_top = index in upper_edge
+                window = max(ROUNDING_ALLOWANCE_MM, gap if prefer_top else gap / 5)
+                x, y = min(locations, key=lambda point: (
+                    ceil(point[0] / window), -point[1] if prefer_top else point[1], point[0],
+                ))
             score = (x + length, x, y, -angle if prefer_larger_angle else angle)
             if best is None or score < best[0]:
                 best = score, (x, y, angle, length, width)

@@ -39,12 +39,11 @@ MAX_ORDER_TRIALS = 1600
 ORDER_SEARCH_BUDGET = 70_000
 ROTATED_ORDER_TRIALS = 360
 PASS_CLEARANCE_PADDING_MM = 0.003
-MAX_CONTOUR_POINTS = 128
+MAX_CONTOUR_POINTS = 600
 MAX_CLEARANCE_TESTS = 200_000
 MAX_CONTOUR_ROTATION_PARTS = 20
 MAX_DETAILED_LAYOUT_PARTS = 50
 MAX_EXACT_SPLIT_PARTS = 16
-MAX_DETAILED_PART_POINTS = 512
 MAX_DETAILED_SPLITS = 16
 DETAILED_OUTLINE_TOLERANCE_MM = 0.5
 
@@ -706,7 +705,7 @@ def _concave_footprint(part, paths, hull, budget):
 def _detailed_footprint(part, paths, hull):
     """Build a bounded conservative footprint for a strongly recessed outline."""
     members = [paths[index] for index in part.indices]
-    if len(hull) < 3 or sum(len(path.points) for path in members) > MAX_DETAILED_PART_POINTS:
+    if len(hull) < 3 or sum(len(path.points) for path in members) > MAX_CONTOUR_POINTS:
         return None
     origin_x, origin_y = part.box.min_x, part.box.min_y
     geometry = [(path, tuple((x - origin_x, y - origin_y) for x, y in path.points)) for path in members]
@@ -1382,6 +1381,38 @@ def _contour_variants(positions, pieces, rotation_boxes, hulls, outlines, *, kee
     return variants
 
 
+def _roll_fill_orders(positions, recessed, page_length, usable_width):
+    """Reserve lanes beside the long pieces and fill them before closing the roll."""
+    long = []
+    strips = []
+    wide = []
+    remaining = []
+    recesses = []
+    for index, (_, _, _, length, width) in positions.items():
+        if length > page_length:
+            long.append(index)
+        elif recessed.get(index, 0) > 0 and length > .4 * page_length and width > .4 * usable_width:
+            recesses.append(index)
+        elif width >= usable_width / 2:
+            wide.append(index)
+        elif length > page_length / 2:
+            strips.append(index)
+        else:
+            remaining.append(index)
+    long.sort(key=lambda index: (-positions[index][3], index))
+    strips.sort(key=lambda index: (-positions[index][3] * positions[index][4], index))
+    wide.sort(key=lambda index: (positions[index][3], index))
+    remaining.sort()
+    recesses.sort(key=lambda index: (-recessed[index], index))
+    for first in recesses[:2] or [None]:
+        early = [] if first is None else [first]
+        late = [index for index in recesses if index != first]
+        order = (*early, *long, *strips, *late, *wide, *remaining)
+        upper_edge = set(long + late)
+        yield order, upper_edge
+        yield order, positions.keys() - upper_edge
+
+
 def nest_paths(paths, *, width_mm, gap_mm, margin_mm, rotation, page_length_mm, length_mm=None,
                next_pass_margin_mm=0):
     """Lay out complete pieces without rescaling or reflecting the source paths.
@@ -1627,50 +1658,63 @@ def nest_paths(paths, *, width_mm, gap_mm, margin_mm, rotation, page_length_mm, 
         if len(parts) <= MAX_DETAILED_LAYOUT_PARTS:
             detailed = {}
             for index, part in enumerate(parts):
-                if index not in outlines:
-                    shape = _detailed_footprint(part, source, hulls[index])
-                    if shape is not None:
-                        detailed[index] = shape
-            if detailed:
-                large_job = len(parts) > MAX_EXACT_SPLIT_PARTS
-                if large_job:
-                    detailed = _choose_detailed_footprints(hulls, detailed | triangles)
+                shape = _detailed_footprint(part, source, hulls[index])
+                if shape is not None and (index not in triangles or len(shape) < len(triangles[index])):
+                    detailed[index] = shape
+            has_detailed = bool(detailed)
+            large_job = len(parts) > MAX_EXACT_SPLIT_PARTS
+            # Dense exact outlines can exhaust the obstacle budget even for two parts.
+            detailed = triangles | detailed
+            footprints = (detailed.get(index, (hull,)) for index, hull in enumerate(hulls))
+            if detailed and (large_job or contour_edge_work(footprints) > MAX_OBSTACLE_EDGES):
+                detailed = _choose_detailed_footprints(hulls, detailed)
 
-                @lru_cache(maxsize=None)
-                def detailed_at(index, angle):
-                    if index in detailed:
-                        return tuple(transform(index, angle, component) for component in detailed[index])
-                    return (hull_at(index, angle),) if large_job else footprint(index, angle)
+            @lru_cache(maxsize=None)
+            def detailed_at(index, angle):
+                if index in detailed:
+                    return tuple(transform(index, angle, component) for component in detailed[index])
+                return (hull_at(index, angle),)
 
-                def detailed_fits(candidate):
-                    length, cuts, fits = page_layout(candidate)
-                    return (fits and length < best[0][1] - GEOMETRY_EPSILON
-                            and (material_length is None or length + margin <= material_length + GEOMETRY_EPSILON)
-                            and all(y + width <= usable_y + GEOMETRY_EPSILON for _, y, _, _, width in candidate.values())
-                            and not _pass_clearance_shifts(candidate, cuts, start_margin, next_pass_margin)
-                            and _placed_contours_clear(parts, source, candidate, gap, rotation_boxes=rotation_boxes))
+            def detailed_fits(candidate):
+                length, cuts, fits = page_layout(candidate)
+                return (fits and length < best[0][1] - GEOMETRY_EPSILON
+                        and (material_length is None or length + margin <= material_length + GEOMETRY_EPSILON)
+                        and all(y + width <= usable_y + GEOMETRY_EPSILON for _, y, _, _, width in candidate.values())
+                        and not _pass_clearance_shifts(candidate, cuts, start_margin, next_pass_margin)
+                        and _placed_contours_clear(parts, source, candidate, gap, rotation_boxes=rotation_boxes))
 
+            def compact_for_passes(initial, order, upper_edge=None):
+                candidate = compact_contour_layout(initial, detailed_at, usable_y, gap, order=order,
+                                                   upper_edge=upper_edge)
+                if candidate is None:
+                    return
+                if detailed_fits(candidate):
+                    consider(candidate)
+                    return
+                for separated in _separate_short_groups(candidate, page_length, next_pass_margin, gap,
+                                                         best[0][1] - start_margin):
+                    if detailed_fits(separated):
+                        consider(separated)
+                        return
+
+            if has_detailed:
                 initial = best[1]
                 contour_orders = dict.fromkeys(tuple(sorted(initial, key=key)) for key in order_keys) if detailed else ()
                 for order in contour_orders:
-                    candidate = compact_contour_layout(initial, detailed_at, usable_y, gap, order=order)
-                    if candidate is None:
-                        continue
-                    if detailed_fits(candidate):
-                        consider(candidate)
-                        continue
-                    for separated in _separate_short_groups(candidate, page_length, next_pass_margin, gap,
-                                                             best[0][1] - start_margin):
-                        if detailed_fits(separated):
-                            consider(separated)
-                            break
-
+                    compact_for_passes(initial, order)
                 if large_job:
                     settings = dict(width_mm=width, gap_mm=spacing, margin_mm=margin, rotation=rotation,
                                     page_length_mm=page_length, next_pass_margin_mm=next_pass_margin)
                     repeated = _repeated_layout(parts, source, paths, rotation_boxes, start_margin, gap, settings)
                     if repeated is not None and detailed_fits(repeated):
                         consider(repeated)
+
+            if best[0][2] > 1:
+                initial = best[1]
+                recessed = {index: _area_twice(hulls[index]) - fsum(map(_area_twice, components))
+                            for index, components in detailed.items()}
+                for order, upper_edge in _roll_fill_orders(initial, recessed, page_length, usable_y):
+                    compact_for_passes(initial, order, upper_edge)
 
     (priority, _, pages), positions = best
     if priority == 3:
