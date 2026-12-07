@@ -15,6 +15,8 @@ from machine import MAX_PATHS, MAX_POINTS, PlotterError, number as bounded_numbe
 
 
 DEFAULT_SP4_COMPENSATION_MM = 1.5
+MAX_SP4_OUTLINE_DEVIATION_MM = 0.25
+MAX_SP4_PERIMETER_CHANGE_MM = 0.5
 
 
 def sp4_compensation_from_left(left_mm):
@@ -144,6 +146,14 @@ def _entry_vertices(boundary, vertices, left_mm):
     return [list(point) for point in coords[start:] + coords[:start]]
 
 
+def _has_small_outline_change(polygon, restored):
+    if abs(polygon.length - restored.length) > MAX_SP4_PERIMETER_CHANGE_MM:
+        return False
+    before, after = polygon.exterior, restored.exterior
+    return (before.buffer(MAX_SP4_OUTLINE_DEVIATION_MM).covers(after)
+            and after.buffer(MAX_SP4_OUTLINE_DEVIATION_MM).covers(before))
+
+
 def _offset_ring(vertices, clockwise_mm, counterclockwise_mm, number):
     if len(vertices) < 3 or any(
         not isinstance(point, (list, tuple)) or len(point) != 2
@@ -165,10 +175,13 @@ def _offset_ring(vertices, clockwise_mm, counterclockwise_mm, number):
     if shifted.is_empty or shifted.geom_type != "Polygon" or shifted.interiors or not shifted.is_valid:
         raise PlotterError(f"Контур {number}: поправка ножа убирает контур, делит его или создаёт отверстие.")
 
-    # A narrow finger or recessed slot can disappear even when the result is
-    # still a single polygon. A reversible offset must recover the cut profile.
+    # Round-trip the offset to bound the change to the part, including shallow
+    # facets in sampled curves. A folded edge can disappear within the same
+    # narrow band, so also bound changes in perimeter length.
     restored = shifted.buffer(-distance, join_style="mitre")
-    if polygon.symmetric_difference(restored).area > polygon.length * 1e-6:
+    if (restored.is_empty or restored.geom_type != "Polygon" or restored.interiors or not restored.is_valid
+            or (polygon.symmetric_difference(restored).area > polygon.length * 1e-6
+                and not _has_small_outline_change(polygon, restored))):
         raise PlotterError(f"Контур {number}: поправка ножа искажает узкий участок или острый угол.")
 
     boundary = orient(shifted, sign=1 if ccw else -1).exterior

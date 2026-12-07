@@ -104,6 +104,29 @@ class KnifeCompensationTests(unittest.TestCase):
             with self.subTest(points=points), self.assertRaisesRegex(PlotterError, "Контур 1"):
                 compensate_closed_paths([ring(points)], left)
 
+    def test_round_trip_accepts_shallow_steps_but_rejects_larger_ones(self):
+        for offset in (-1.5, 1.5):
+            for depth in (0.2, 0.3):
+                edge = 20 + (-depth if offset > 0 else depth)
+                source = ring([[0, 0], [20, 0], [20, 10], [edge, 10], [edge, 10.1],
+                               [20, 10.1], [20, 20], [0, 20]], partNumber=3)
+                with self.subTest(offset=offset, depth=depth):
+                    if depth == 0.3:
+                        with self.assertRaisesRegex(PlotterError, "искажает узкий участок"):
+                            compensate_closed_paths([source], -offset)
+                        continue
+                    corrected, = compensate_closed_paths([source], -offset)
+                    self.assertTrue(Polygon(corrected["points"]).equals(
+                        Polygon(source["points"]).buffer(offset, join_style="mitre")))
+                    self.assertEqual(corrected["partNumber"], 3)
+                    self.assertNotEqual(source["points"], corrected["points"])
+
+    def test_round_trip_rejects_a_deep_slot_running_close_to_an_edge(self):
+        source = ring([[0, 0], [100, 0], [100, 100], [0.04, 100], [0.04, 20],
+                       [0.02, 20], [0.02, 100], [0, 100]])
+        with self.assertRaisesRegex(PlotterError, "искажает узкий участок"):
+            compensate_closed_paths([source], -1.5)
+
     def test_point_budget_is_cumulative_and_nonfinite_distances_are_rejected(self):
         square = ring([[1, 1], [9, 1], [9, 9], [1, 9]])
         with patch("knife_compensation.MAX_POINTS", 7), self.assertRaisesRegex(PlotterError, "Контур 2"):
