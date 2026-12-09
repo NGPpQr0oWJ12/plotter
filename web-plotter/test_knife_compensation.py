@@ -121,6 +121,12 @@ class KnifeCompensationTests(unittest.TestCase):
                     self.assertEqual(corrected["partNumber"], 3)
                     self.assertNotEqual(source["points"], corrected["points"])
 
+    def test_round_trip_accepts_outline_deviation_within_updated_limit(self):
+        source = ring([[0, 0], [20, 0], [20, 10], [19.48, 10.55], [20, 11.1], [20, 20], [0, 20]])
+        corrected, = compensate_closed_paths([source], -1.5)
+        self.assertTrue(Polygon(corrected["points"]).equals(
+            Polygon(source["points"]).buffer(1.5, join_style="mitre")))
+
     def test_round_trip_rejects_a_deep_slot_running_close_to_an_edge(self):
         source = ring([[0, 0], [100, 0], [100, 100], [0.04, 100], [0.04, 20],
                        [0.02, 20], [0.02, 100], [0, 100]])
