@@ -46,6 +46,7 @@ MAX_DETAILED_LAYOUT_PARTS = 50
 MAX_EXACT_SPLIT_PARTS = 16
 MAX_DETAILED_SPLITS = 16
 DETAILED_OUTLINE_TOLERANCE_MM = 0.5
+TRIO_OUTLINE_TOLERANCE_MM = 1.5
 
 
 class NestingFitError(PlotterError):
@@ -702,7 +703,7 @@ def _concave_footprint(part, paths, hull, budget):
     return points, triangles
 
 
-def _detailed_footprint(part, paths, hull):
+def _detailed_footprint(part, paths, hull, *, tolerance=DETAILED_OUTLINE_TOLERANCE_MM):
     """Build a bounded conservative footprint for a strongly recessed outline."""
     members = [paths[index] for index in part.indices]
     if len(hull) < 3 or sum(len(path.points) for path in members) > MAX_CONTOUR_POINTS:
@@ -719,7 +720,6 @@ def _detailed_footprint(part, paths, hull):
             return None
         padded = outline.simplify(0)
         if len(padded.exterior.coords) > 32:
-            tolerance = DETAILED_OUTLINE_TOLERANCE_MM
             padded = outline.simplify(tolerance).buffer(tolerance * 1.01, join_style="mitre")
         if padded.geom_type != "Polygon" or padded.interiors or not padded.covers(outline):
             return None
@@ -1381,6 +1381,63 @@ def _contour_variants(positions, pieces, rotation_boxes, hulls, outlines, *, kee
     return variants
 
 
+def _recessed_trios(parts, source, hulls, rotation_boxes, transform, usable_width, gap):
+    """Try a reversed piece between two recessed pieces of the same size."""
+    groups = defaultdict(list)
+    for index, part in enumerate(parts):
+        if len(rotation_boxes[index]) > 1:
+            groups[round(part.box.length, 3), round(part.box.width, 3)].append(index)
+
+    clearance = gap + ROUNDING_ALLOWANCE_MM
+    for group in groups.values():
+        if len(group) < 3:
+            continue
+        footprints = {}
+        for index in group:
+            shape = _detailed_footprint(parts[index], source, hulls[index],
+                                        tolerance=TRIO_OUTLINE_TOLERANCE_MM)
+            if shape is not None:
+                footprints[index] = shape
+        eligible = tuple(footprints)
+        for start in range(0, len(eligible) - 2, 3):
+            left, right, middle = trio = eligible[start:start + 3]
+
+            @lru_cache(maxsize=None)
+            def footprint(index, angle):
+                return tuple(transform(index, angle, component) for component in footprints[index])
+
+            # Three interleaved pieces must use less roll per piece than rows of two.
+            length_limit = 1.5 * (parts[left].box.length + gap) - gap
+            best = None
+            for angle in (0, 180, 90, 270):
+                base = angle % 180
+                if any(base not in rotation_boxes[index] for index in trio):
+                    continue
+                for index in trio:
+                    boxes = rotation_boxes[index]
+                    box = boxes[base]
+                    boxes[base + 180] = Box(-box.max_x, -box.max_y, -box.min_x, -box.min_y)
+                turns = {left: angle, right: angle, middle: (angle + 180) % 360}
+                boxes = {index: rotation_boxes[index][turns[index]] for index in trio}
+                if (boxes[left].width + boxes[right].width + clearance > usable_width
+                        or boxes[middle].width > usable_width):
+                    continue
+                second_row = max(boxes[left].length, boxes[right].length) + clearance
+                initial = {index: (second_row if index == middle else 0.0, 0.0, turns[index], box.length, box.width)
+                           for index, box in boxes.items()}
+                packed = compact_contour_layout(initial, footprint, usable_width, gap, order=trio)
+                if packed is None:
+                    continue
+                length = max(x + size_x for x, _, _, size_x, _ in packed.values())
+                if length < length_limit and _placed_contours_clear(parts, source, packed, gap,
+                                                                    rotation_boxes=rotation_boxes):
+                    width = max(y + size_y for _, y, _, _, size_y in packed.values())
+                    best = length, width, packed
+                    length_limit = length
+            if best is not None:
+                yield left, best
+
+
 def _roll_fill_orders(positions, recessed, page_length, usable_width):
     """Reserve lanes beside the long pieces and fill them before closing the roll."""
     long = []
@@ -1708,6 +1765,33 @@ def nest_paths(paths, *, width_mm, gap_mm, margin_mm, rotation, page_length_mm, 
                     repeated = _repeated_layout(parts, source, paths, rotation_boxes, start_margin, gap, settings)
                     if repeated is not None and detailed_fits(repeated):
                         consider(repeated)
+
+            trios = dict(_recessed_trios(parts, source, hulls, rotation_boxes, transform, usable_y, gap))
+            if trios:
+                grouped = {index for _, _, trio in trios.values() for index in trio}
+                all_options = dict(pieces)
+                grouped_pieces = [(index, variants or all_options[index])
+                                  for index, variants in orthogonal if index not in grouped]
+                grouped_pieces.extend((index, [(0, length, width)]) for index, (length, width, _) in trios.items())
+
+                def consider_grouped(candidate):
+                    if candidate is None:
+                        return None
+                    expanded = {}
+                    for index, position in candidate.items():
+                        if index not in trios:
+                            expanded[index] = position
+                            continue
+                        # The trio moves as one rectangle, with the verified offsets inside it.
+                        x, y = position[:2]
+                        for member, (dx, dy, angle, length, width) in trios[index][2].items():
+                            expanded[member] = (x + dx, y + dy, angle, length, width)
+                    return consider(expanded)
+
+                for order in orders:
+                    consider_grouped(max_rects_layout(grouped_pieces, usable_x, usable_y, gap, order, continuous=True))
+                    consider_grouped(_continuous_layout(grouped_pieces, usable_y, gap, order))
+                _search_orders(grouped_pieces, usable_x, usable_y, gap, consider_grouped)
 
             if best[0][2] > 1:
                 initial = best[1]

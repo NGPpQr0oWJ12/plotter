@@ -410,6 +410,35 @@ class NestingTests(unittest.TestCase):
         first, second = rotated["placements"]
         self.assertAlmostEqual(abs(first["angle"] - second["angle"]), 180)
 
+    def test_rotation_interleaves_three_recessed_pieces_with_exterior_notches(self):
+        outline = [(0, 0), (1000, 0), (1000, 60), (60, 60), (60, 590), (1000, 590), (1000, 650), (0, 650)]
+        paths = []
+        for number in range(1, 4):
+            x = 1250 * number
+            paths.extend([
+                {**contour([(x + u, v) for u, v in outline]), "partNumber": number},
+                {**contour([(x + 1, 325), (x - 3, 325)], closed=False), "partNumber": number, "notch": True},
+            ])
+        settings = dict(width_mm=1400, gap_mm=15, margin_mm=7, page_length_mm=2450)
+        unrotated = pack(paths, **settings)
+        result = pack(paths, rotation="any", **settings)
+        self.assertLess(result["lengthMm"], 1120)
+        self.assertLess(result["lengthMm"], unrotated["lengthMm"])
+        self.assertEqual((result["partCount"], result["pageCount"]), (3, 1))
+        left, middle, right = sorted(result["placements"], key=lambda part: part["y"])
+        self.assertEqual(left["angle"], right["angle"])
+        self.assertEqual(abs(middle["angle"] - left["angle"]), 180)
+        shapes = []
+        for part in result["placements"]:
+            outline_index, notch_index = part["indices"]
+            shape = union_all((Polygon(result["paths"][outline_index]["points"]),
+                               LineString(result["paths"][notch_index]["points"])))
+            self.assertTrue(all(shape.distance(other) >= 15 for other in shapes))
+            shapes.append(shape)
+        locked_paths = [{**path, "partRotation": "none"} for path in paths]
+        locked = pack(locked_paths, rotation="any", **settings)
+        self.assertEqual(locked["placements"], unrotated["placements"])
+
     def test_concave_parts_use_the_recess_and_keep_a_valid_arrangement(self):
         outline = contour([[0, 0], [100, 0], [100, 25], [25, 25], [25, 100], [0, 100]])
         hole = contour([[5, 50], [10, 50], [10, 55], [5, 55]])
