@@ -1,5 +1,6 @@
 import math
 import unittest
+from unittest.mock import patch
 
 from designer_cad import CadDesignError, edit_design, prepare_design, validate_design
 
@@ -69,6 +70,22 @@ class QuickTrimTests(unittest.TestCase):
         self.assertEqual((tail["start"], tail["end"], untouched), ([10, 0], [20, 0], unrelated))
         erased = edit_design(response["entities"], "split-intersections", {"removeIds": [head["id"]]})
         self.assertEqual(erased["entities"], [tail, unrelated])
+
+    def test_whole_objects_can_be_deleted_when_intersection_search_reaches_its_limit(self):
+        target = line("target", [0, 0], [20, 0])
+        first = {"id": "first", "type": "polyline", "layer": "0", "closed": False,
+                 "points": [[6, -5], [6, 5], [8, 5]]}
+        second = line("second", [10, -5], [10, 5])
+        attached = line("attached", [6, 3], [7, 3], notch=True, parentId="first")
+        entities = [target, first, second, attached]
+        for limit, maximum in (("MAX_TRIM_EDGES", 1), ("MAX_TRIM_CHECKS", 0)):
+            with self.subTest(limit=limit), patch(f"designer_cad.{limit}", maximum):
+                result = edit_design(entities, "split-intersections", {"removeIds": ["first", "second"]})
+                self.assertTrue(result["changed"])
+                self.assertEqual(result["entities"], [target])
+                self.assertEqual(result["selectedIds"], [])
+                with self.assertRaisesRegex(CadDesignError, "Слишком много"):
+                    edit_design(entities, "split-intersections", {"id": "first", "edgeIndex": 0, "removeSpan": True})
 
     def test_deleting_one_polyline_span_opens_only_that_side_and_splits_its_neighbor(self):
         contour = {"id": "outline", "type": "polyline", "layer": "cut", "closed": True,
