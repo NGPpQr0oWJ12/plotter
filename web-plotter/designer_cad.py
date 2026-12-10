@@ -47,6 +47,10 @@ class _CurveDetailLimit(CadDesignError):
     """The requested curve resolution exceeds a sampling limit."""
 
 
+class _IntersectionLimit(CadDesignError):
+    """The optional intersection search exceeded its work budget."""
+
+
 DESIGN_CURVE_TOLERANCE_MM = 0.01
 MAX_NOTCH_SERIES = 100
 MAX_GROUP_DEPTH = 32
@@ -2256,7 +2260,7 @@ def _intersection_cuts(targets, cutters):
     for scope, edge in cutters:
         edge_count += 1
         if edge_count > MAX_TRIM_EDGES:
-            raise CadDesignError("Слишком много рёбер для разделения в пересечениях.")
+            raise _IntersectionLimit("Слишком много рёбер для разделения в пересечениях.")
         scopes[scope].append(edge)
     if not scopes:
         return {}
@@ -2270,7 +2274,7 @@ def _intersection_cuts(targets, cutters):
         candidates = trees[scope].query(edge.geometry)
         checks += len(candidates)
         if edge_count > MAX_TRIM_EDGES or checks > MAX_TRIM_CHECKS:
-            raise CadDesignError("Слишком много пересечений для разделения. Уменьшите область выбора.")
+            raise _IntersectionLimit("Слишком много пересечений для разделения. Уменьшите область выбора.")
         positions = sorted(position for cutter in candidates
                            for position in _quick_trim_crossings(edge, scopes[scope][cutter]))
         previous = edge.start
@@ -2392,7 +2396,13 @@ def _split_intersections(entities, by_id, options):
 
     targets = ((entity, index, edge) for entity in entities if entity is not source and entity["id"] not in removed
                for index, edge in _intersection_edges(entity, editable=True))
-    cuts = _intersection_cuts(targets, cutters)
+    try:
+        cuts = _intersection_cuts(targets, cutters)
+    except _IntersectionLimit:
+        if source is not None:
+            raise
+        # Whole-object removal does not require splitting the surviving geometry.
+        return _apply_intersection_edits(entities, {}, removed), [], None, True
     replacements = {identifier: _intersection_pieces(by_id[identifier], stops) for identifier, stops in cuts.items()}
     if source is not None:
         replacements[source["id"]] = _remove_intersection_edge(source, index)
