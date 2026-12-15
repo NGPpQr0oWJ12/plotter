@@ -8,7 +8,7 @@ from shapely import LineString, Polygon, union_all
 from cut_plan import prepare_cut_plan
 from designer_cad import prepare_design
 from machine import PlotterError
-from nesting import NestingFitError, _separate_short_groups, identify_parts, nest_paths
+from nesting import NestingFitError, _separate_short_groups, identify_parts, nest_paths, validate_placed_parts
 
 
 def contour(points, *, layer="Лекало", closed=True):
@@ -32,6 +32,12 @@ def tilt(path, angle, *, x=0, y=0):
 
 
 class NestingTests(unittest.TestCase):
+    def test_roll_edge_includes_controller_offset_and_uses_visible_copy_number(self):
+        part = {**rectangle(20, 740, 990, 650), "partNumber": 10, "partDisplayNumber": "11/1"}
+        with self.assertRaisesRegex(PlotterError, "Деталь 11/1 .*по ширине на 0,01 мм"):
+            validate_placed_parts([part], width=1390, margin=0, gap=3)
+        validate_placed_parts([part], width=1400.01, margin=10, gap=3)
+
     def test_registry_part_names_follow_numbered_parts_after_nesting(self):
         identifier = "f" * 32
         paths = [{**rectangle(0, 0, 90, 50), "partNumber": 5, "partDisplayNumber": "6/1",

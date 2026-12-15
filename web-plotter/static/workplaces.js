@@ -2705,15 +2705,20 @@ export function mountWorkplaces({ request, navigateLayout, addRegisteredParts, f
         ...(record ? { id: record.id, revision: record.revision } : {}), ...value });
       editor.document = record;
       await refreshRegistry();
+      if (record.sync?.parts) refreshSavedParts();
       onSaved();
       return record;
     }
 
-    function saveDocument(value, { automatic }) {
+    async function saveDocument(value, { automatic, selection }) {
       if (record?.kind === "part") return persistDocument(value, record.parent);
       const remembered = find(cadDrawingFolder);
       const defaultFolder = remembered?.kind === "folder" ? remembered.id : null;
       if (automatic) return persistDocument(value, record ? record.parent : defaultFolder);
+      const { entries: updates } = await post("/api/registry", {
+        action: "drawing-updates", sourceDrawingKey, entities: value.entities,
+        ...(record ? { id: record.id, revision: record.revision } : {}),
+      });
       return new Promise(resolve => {
         let folder = record ? record.parent : defaultFolder;
         const moveNotice = el("p", "Главный чертёж будет перемещён в выбранную папку.", "workplace-form-note");
@@ -2725,13 +2730,35 @@ export function mountWorkplaces({ request, navigateLayout, addRegisteredParts, f
         destination.showFolder(folder);
         const content = el("div", destination.section, "workplace-form-grid");
         if (record) content.append(moveNotice);
+        const choices = [];
+        const repack = input("checkbox", "", { checked: true });
+        if (updates.length) {
+          content.append(el("strong", "Обновить детали и раскладки"),
+            el("p", "Выбранные детали изменятся в реестре, комплектах и черновиках нарядов. Отправленные наряды сохранят прежние контуры.", "workplace-form-note"));
+          for (const part of updates) {
+            const checkbox = input("checkbox", "", { checked: Boolean(part.matched), disabled: !!part.error && !selection.length });
+            const parent = find(part.parent);
+            const title = parent ? `${part.name} · ${parent.name}` : part.name;
+            content.append(field(title, checkbox));
+            const note = part.error ? (selection.length ? `${part.error} Отметьте для замены текущим выделением.` : part.error)
+              : part.relinked ? "Изменился состав контуров или надсечек. Проверьте привязку."
+              : !part.matched ? "Чертёж и реестр уже различались. Отметьте, чтобы применить версию с чертежа." : "";
+            if (note) content.append(el("small", note, "workplace-form-note"));
+            choices.push({ checkbox, part });
+          }
+          content.append(field("Выполнить автораскладку, если новое положение деталей не проходит проверку", repack));
+        }
         modal.addEventListener("close", () => {
           if (modal.returnValue !== "saved") resolve(false);
         }, { once: true });
         formDialog("Сохранить главный чертёж", content, "Сохранить", async () => {
           destination.section.inert = true;
           try {
-            const savedDocument = await persistDocument(value, folder);
+            const updateParts = choices.filter(item => item.checkbox.checked).map(({ part }) => ({
+              id: part.id, revision: part.revision, ...(part.error ? { selection } : {}),
+            }));
+            const savedDocument = await persistDocument(updateParts.length
+              ? { ...value, updateParts, repack: repack.checked } : value, folder);
             cadDrawingFolder = savedDocument.parent ?? "";
             try { localStorage.setItem(CAD_DRAWING_FOLDER_KEY, cadDrawingFolder); } catch { /* Use the in-memory value. */ }
             resolve(savedDocument);

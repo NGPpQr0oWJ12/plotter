@@ -228,6 +228,91 @@ class ProductionTests(unittest.TestCase):
         target.restore_registry(self.store.export_registry())
         self.assertEqual(target.drawing_parts(drawing["id"])["entries"], self.store.drawing_parts(drawing["id"])["entries"])
 
+    def linked_drawing(self):
+        drawing = self.store.save_registry({"kind": "drawing", "name": "Источник", "sourceDrawingKey": "a" * 32,
+                                            "entities": self.part["entities"]})
+        self.part = self.store.save_registry({**self.part, "sourceDrawingKey": drawing["sourceDrawingKey"],
+                                              "sourceEntityIds": ["closed"], "partLegend": {"developer": "Автор"}})
+        return drawing
+
+    def test_drawing_sync_preserves_placement_and_updates_drafts_but_not_issued_orders(self):
+        drawing = self.linked_drawing()
+        layout = self.save_backup_layout()
+        cut = self.add_cut("Ткань")
+        self.arrange(cut)
+        issued = self.store.save_order({"number": "260552"})
+        issued = self.store.save_cut({"orderId": issued["id"], "orderRevision": issued["revision"],
+                                      "name": "Ткань", "widthMm": 1500, "members": [self.member(self.kit)]})
+        sent = issued["cutId"]
+        self.store.publish_order(issued, verify_arrangement)
+        snapshot = self.store.workspace(sent, "operator")
+        for point in drawing["entities"][0]["points"]:
+            point[0] += 500
+        self.assertEqual(self.store.drawing_updates(drawing)["entries"], [])
+        drawing["entities"][0]["points"][2][1] += 5
+        updates = self.store.drawing_updates(drawing)["entries"]
+        self.assertTrue(updates[0]["matched"])
+        saved = self.store.save_registry({**drawing, "updateParts": updates})
+        self.assertEqual(saved["sync"], {"parts": 1, "layouts": 2, "repacked": 0, "review": []})
+        self.assertEqual(self.store.drawing_updates(saved)["entries"], [])
+        self.assertEqual(self.store.registry(self.part["id"])["partLegend"], self.part["partLegend"])
+        updated = self.store.kit_layout(self.kit["id"], 1500, 1)
+        self.assertTrue(updated["valid"])
+        self.assertEqual(updated["revision"], layout["revision"] + 1)
+        for workspace in (updated["workspace"], self.store.workspace(cut, "design")["workspace"]):
+            for path in workspace["paths"]:
+                self.assertEqual(min(x for x, _ in path["points"]), 50 * path["partNumber"])
+                self.assertEqual(max(y for _, y in path["points"]), 35)
+        self.assertEqual(snapshot, self.store.workspace(sent, "operator"))
+        with self.assertRaises(WorkspaceConflict):
+            self.store.save_kit_layout(layout, verify_arrangement)
+
+    def test_drawing_sync_relinks_replaced_contour_via_notch_and_preserves_new_notches(self):
+        drawing = self.linked_drawing()
+        notch = {"id": "mark", "type": "line", "layer": "0", "parentId": "closed", "notch": True,
+                 "start": [0, 15], "end": [0, 10]}
+        drawing["entities"].append(notch)
+        saved = self.store.save_registry({**drawing, "updateParts": [self.part]})
+        contour = {**saved["entities"][0], "id": "replacement"}
+        contour["points"][2][1] += 30
+        mark = {**notch, "parentId": "replacement"}
+        changed = {**saved, "entities": [contour, mark, {**mark, "id": "second", "start": [5, 15], "end": [5, 10]}]}
+        automatic = self.store.save_registry(changed)
+        link, = self.store.drawing_parts(automatic["id"], resolve_contours=True)["entries"]
+        self.assertIn("replacement", link["sourceEntityIds"])
+        self.assertIn("closed", self.store.registry(self.part["id"])["sourceEntityIds"])
+        updates = self.store.drawing_updates(automatic)["entries"]
+        self.assertTrue(updates[0]["relinked"])
+        self.store.save_registry({**automatic, "updateParts": updates})
+        part = self.store.registry(self.part["id"])
+        self.assertEqual(set(part["sourceEntityIds"]), {"replacement", "mark", "second"})
+        self.assertEqual(sum(bool(path.get("notch")) for path in part["paths"]), 2)
+
+    def test_drawing_sync_missing_contour_requires_selection_and_stale_part_rolls_back(self):
+        drawing = self.linked_drawing()
+        changed = {**drawing, "entities": [{**drawing["entities"][0], "id": "new"}]}
+        update, = self.store.drawing_updates(changed)["entries"]
+        self.assertIn("error", update)
+        with self.assertRaises(ValueError):
+            self.store.save_registry({**changed, "updateParts": [update]})
+        self.assertEqual(self.store.registry(drawing["id"]), drawing)
+        update["selection"] = ["new"]
+        self.store.save_registry(self.part)
+        with self.assertRaises(WorkspaceConflict):
+            self.store.save_registry({**changed, "updateParts": [update]})
+        self.assertEqual(self.store.registry(drawing["id"]), drawing)
+        update["revision"] += 1
+        self.store.save_registry({**changed, "updateParts": [update]})
+        self.assertEqual(self.store.registry(self.part["id"])["sourceEntityIds"], ["new"])
+
+    def test_drawing_sync_does_not_accept_collisions_or_repack_without_opt_in(self):
+        drawing = self.linked_drawing()
+        self.save_backup_layout()
+        drawing["entities"][0]["points"][1][0] += 30
+        saved = self.store.save_registry({**drawing, "updateParts": [self.part]}, nest=lambda _: self.fail())
+        self.assertEqual(len(saved["sync"]["review"]), 1)
+        self.assertFalse(self.store.kit_layout(self.kit["id"], 1500, 1)["valid"])
+
     def test_main_drawing_developer_persists_without_changing_linked_part_signature(self):
         self.store.update_cad_developers({"action": "set-default", "name": "Из справочника"})
         contour = self.part["entities"][0]

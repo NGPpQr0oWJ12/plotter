@@ -181,6 +181,7 @@
 .cad-stamp-pairs { font-size: 21px; overflow-wrap: anywhere; }
 .cad-saved-parts :is(button, input):focus-visible { outline: 2px solid #132c1a; outline-offset: -3px; }
 .cad-saved-parts-content p { margin: 0; color: var(--plotter-mid); font-size: 13px; overflow-wrap: anywhere; }
+.cad-saved-parts-content .cad-multi-part-hint { margin: 0 8px 8px; }
 .cad-editor .cad-saved-part-open { justify-self: start; white-space: normal; }
 
 @container cad-work (max-width: 640px) {
