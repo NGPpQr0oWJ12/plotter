@@ -46,6 +46,8 @@ const IMPORT_DOUBLED_LINE = "Замкнутый контур из двух со�
 const IMPORT_ANNOTATIONS = { DIMENSION: "Размеры", SOLID: "Заливки", TEXT: "Надписи", MTEXT: "Многострочные надписи",
   HATCH: "Штриховки", LEADER: "Выноски", MLEADER: "Мультивыноски", IMAGE: "Изображения" };
 const DEG = Math.PI / 180;
+const isArcMeasure = tool => tool === "measure-radius" || tool === "measure-arc";
+const isMeasure = tool => tool === "measure" || isArcMeasure(tool);
 const ROTATION_SNAP_STEP = 45;
 const ARC_CONTOUR_SNAP_PX = 13;
 const ARC_CUES = {
@@ -205,6 +207,13 @@ function bulgeArc(start, end, bulge) {
 function sampleArc(entity, sample) {
   const steps = Math.max(8, Math.ceil(Math.abs(entity.sweep) / 5));
   return Array.from({ length: steps + 1 }, (_, i) => sample(entity, i / steps));
+}
+
+function arcMeasurement(arc, point) {
+  const { center, radius, startAngle = 0, sweep = 360 } = arc;
+  const curve = { type: "arc", center, radius, startAngle, sweep };
+  return { arc: curve, length: radius * Math.abs(sweep) * DEG,
+    points: [arcPoint(curve, 0), arcPoint(curve, 1)], labelPoint: point };
 }
 
 function samples(entity) {
@@ -817,6 +826,7 @@ const CAD_ICONS = {
   fit: '<use href="#i-fit"/>',
   measure: '<use href="#i-ruler"/>',
   "measure-radius": '<circle cx="12" cy="12" r="8"/><path d="m12 12 5.66-5.66m-4.42.65 4.42-.65-.65 4.42"/><circle cx="12" cy="12" r="1"/>',
+  "measure-arc": '<path d="M3 17a9 9 0 0 1 18 0M3 11v6l5-3m8 0 5 3v-6M6 20h12"/>',
   "annotation-text": '<path d="M5 7V5h14v2M12 5v14m-3 0h6"/>',
   "annotation-leader": '<path d="m4 19 8-9h8M4 19l1-5m-1 5 5-1m4-12V4h6v2m-3-2v4"/>',
   "pair-parts": '<path d="M4 16c2-8 8-11 16-7M4 16l.5-4M4 16l4 1M20 9l-4 1m4-1-1-4"/>',
@@ -895,6 +905,7 @@ const markup = `
         ${iconButton("fit", "Вписать", "action", "Показать чертёж целиком")}
         ${iconButton("measure", "Измерить расстояние", "tool")}
         ${iconButton("measure-radius", "Измерить радиус", "tool")}
+        ${iconButton("measure-arc", "Измерить длину дуги", "tool")}
         ${iconButton("annotation-text", "Надпись", "tool", "Добавить текстовую надпись")}
         ${iconButton("annotation-leader", "Выноска", "tool", "Добавить выноску со стрелкой")}
         ${iconButton("pair-parts", "Связать детали", "tool")}
@@ -1320,6 +1331,7 @@ export function mountCadEditor(container, { document: draft, onBack, onSaveDocum
         </div>
         <div class="cad-saved-parts-content" id="${savedPartsId}" hidden>
           <input class="cad-saved-parts-search" type="search" placeholder="Поиск деталей" aria-label="Поиск по сохранённым деталям">
+          <p class="cad-multi-part-hint">Ctrl + щелчок — выбрать несколько деталей на чертеже</p>
           <div class="cad-saved-parts-results">
             <p class="cad-saved-parts-status" role="status" hidden></p>
             <p class="cad-saved-parts-no-matches" role="status" hidden>Детали не найдены.</p>
@@ -2012,6 +2024,7 @@ export function mountCadEditor(container, { document: draft, onBack, onSaveDocum
     if (tool === "scale") return "Масштаб · Потяните ручку рамки или щёлкните по ней для точного размера.";
     if (tool === "erase") return "Ластик · Щёлкните по участку или проведите по нему курсором.";
     if (tool === "measure-radius") return "Измерить радиус · Щёлкните по дуге или окружности.";
+    if (tool === "measure-arc") return "Измерить длину дуги · Выберите дугу, дуговой участок полилинии или окружность.";
     if (tool === "annotation-text" || tool === "annotation-move") return "Укажите положение текста.";
     if (tool === "annotation-leader") return leaderDraft ? "Укажите положение полки с текстом." : "Укажите точку на контуре.";
     if (tool === "notch-edit") return placingNotch ? "Надсечка · Укажите новую точку на контуре." : "Надсечка · Выберите надсечку.";
@@ -2087,7 +2100,7 @@ export function mountCadEditor(container, { document: draft, onBack, onSaveDocum
     if (existingPart) for (const field of Object.values(partStampFields)) fields[field].readOnly = running;
     if (mainDrawing) fields["drawing-developer"].readOnly = running;
     views["notch-preview"].hidden = !notchPreview;
-    views.measurements.hidden = !["measure", "measure-radius"].includes(tool) || !measurements.length;
+    views.measurements.hidden = !isMeasure(tool) || !measurements.length;
     views["annotation-actions"].hidden = !selectedAnnotation || tool !== "select" || Boolean(annotationDraft);
     for (const action of ["edit-annotation", "move-annotation", "delete-annotation"]) actions[action].disabled = running || active;
     views.erase.hidden = tool !== "erase" || !settings;
@@ -2187,7 +2200,7 @@ export function mountCadEditor(container, { document: draft, onBack, onSaveDocum
     clearPointerMove();
     cancelGesture();
     clearOffset();
-    if (tool === next && ["measure", "measure-radius"].includes(tool)) next = "select";
+    if (tool === next && isMeasure(tool)) next = "select";
     tool = next;
     selectedMeasurement = null;
     selectedAnnotation = hoverAnnotation = leaderDraft = leaderHover = movingAnnotation = null;
@@ -2978,8 +2991,8 @@ export function mountCadEditor(container, { document: draft, onBack, onSaveDocum
     else if (canvas.dataset.scaleAxis) delete canvas.dataset.scaleAxis;
     const measurementPreview = tool === "measure" && pending.length && previewPoint
       ? { points: [pending[0], previewPoint] }
-      : tool === "measure-radius" && cursor ? radiusMeasurementAt(cursor) : null;
-    if (showMeasurements() || tool === "measure" || tool === "measure-radius") drawMeasurements(measurementPreview);
+      : isArcMeasure(tool) && cursor ? arcMeasurementAt(cursor) : null;
+    if (showMeasurements() || isMeasure(tool)) drawMeasurements(measurementPreview);
     else measurementLabels = [];
     if (mainDrawing && shown === current.entities && !printing) drawPairArrows();
     if (annotationEnabled && canvasLayers.has("text") && !printing) drawAnnotations();
@@ -3129,6 +3142,7 @@ export function mountCadEditor(container, { document: draft, onBack, onSaveDocum
   }
 
   function measurementText(measurement) {
+    if (measurement.arc) return `L ${formatLength(measurement.length)}`;
     return measurement.radius == null ? formatLength(distance(...measurement.points)) : `R ${formatLength(measurement.radius)}`;
   }
 
@@ -3139,14 +3153,20 @@ export function mountCadEditor(container, { document: draft, onBack, onSaveDocum
     for (const measurement of lines) {
       const provisional = measurement === preview;
       const [start, end] = measurement.points.map(screen);
-      if (Math.min(start[0], end[0]) > width || Math.min(start[1], end[1]) > height
+      const labelPoint = measurement.arc ? screen(measurement.labelPoint) : mix(start, end, .5);
+      if (measurement.arc ? !within(labelPoint, [0, 0, width, height])
+          : Math.min(start[0], end[0]) > width || Math.min(start[1], end[1]) > height
           || Math.max(start[0], end[0]) < 0 || Math.max(start[1], end[1]) < 0) continue;
       const highlighted = measurement === selectedMeasurement;
       const color = highlighted ? CAD_SELECTED_COLOR : provisional ? "#555" : "#171717";
       context.strokeStyle = color;
       context.lineWidth = highlighted ? 2.5 : 1.5;
       context.setLineDash(provisional ? [3, 4] : [6, 4]);
-      pathLine(measurement.points);
+      if (measurement.arc) {
+        context.beginPath();
+        traceEntityPath(measurement.arc, measurement.points);
+        context.stroke();
+      } else pathLine(measurement.points);
       context.setLineDash([]);
       context.fillStyle = color;
       for (const [x, y] of [start, end]) {
@@ -3154,7 +3174,7 @@ export function mountCadEditor(container, { document: draft, onBack, onSaveDocum
         context.arc(x, y, 2.5, 0, Math.PI * 2);
         context.fill();
       }
-      const [middleX, middleY] = mix(start, end, .5);
+      const [middleX, middleY] = labelPoint;
       const label = measurementText(measurement);
       const length = context.measureText(label).width + 12;
       const x = Math.max(3, Math.min(width - length - 3, middleX - length / 2));
@@ -3187,7 +3207,8 @@ export function mountCadEditor(container, { document: draft, onBack, onSaveDocum
     let nearest = null;
     let tolerance = 6;
     for (const measurement of measurements) {
-      const gap = distance(point, projectToSegment(point, ...measurement.points.map(screen)));
+      const gap = measurement.arc ? distance(point, screen(closestOnArc(world(point), measurement.arc)))
+        : distance(point, projectToSegment(point, ...measurement.points.map(screen)));
       if (gap > tolerance) continue;
       nearest = measurement;
       tolerance = gap;
@@ -3435,8 +3456,10 @@ export function mountCadEditor(container, { document: draft, onBack, onSaveDocum
     const erased = new Set(stroke.map(measurementAt).filter(Boolean));
     if (stroke.length > 1) {
       for (const measurement of measurements) {
-        const [a, b] = measurement.points.map(screen);
-        if (stroke.some((point, index) => index && intersection(stroke[index - 1], point, a, b))) erased.add(measurement);
+        const path = (measurement.arc ? sampleArc(measurement.arc, arcPoint) : measurement.points).map(screen);
+        if (path.some((b, i) => i && stroke.some((point, j) => j && intersection(stroke[j - 1], point, path[i - 1], b)))) {
+          erased.add(measurement);
+        }
       }
     }
     if (!erased.size) return false;
@@ -4026,7 +4049,7 @@ export function mountCadEditor(container, { document: draft, onBack, onSaveDocum
       button.type = "button";
       button.className = "button cad-saved-part";
       button.dataset.savedPart = part.id;
-      if (onEditSavedPart) button.title = "Двойной щелчок открывает деталь на редактирование";
+      if (onEditSavedPart) button.title = "Ctrl + щелчок — добавить к выделению на чертеже. Двойной щелчок — открыть отдельно";
       button.setAttribute("aria-pressed", "false");
       const name = root.createElement("span");
       name.textContent = part.name;
@@ -4164,12 +4187,13 @@ export function mountCadEditor(container, { document: draft, onBack, onSaveDocum
     return found;
   }
 
-  function radiusMeasurementAt(point) {
+  function arcMeasurementAt(point) {
     const contact = hit(point, entity => inActiveGroup(entity) && !entity.notch
       && (entity.type === "circle" || entity.type === "arc" || entity.type === "polyline" && entity.bulges?.some(Boolean)),
     8 / scale, false, "arc");
     if (!contact) return null;
     const arc = contact.entity.type === "polyline" ? polylineEdge(contact.entity, contact.edge).arc : contact.entity;
+    if (tool === "measure-arc") return arcMeasurement(arc, contact.point);
     return { points: [arc.center, contact.point], radius: arc.radius };
   }
 
@@ -4909,8 +4933,8 @@ export function mountCadEditor(container, { document: draft, onBack, onSaveDocum
     }
     resetDirectDistance();
     cursor = null;
-    if (tool === "measure-radius") {
-      const measurement = radiusMeasurementAt(point);
+    if (isArcMeasure(tool)) {
+      const measurement = arcMeasurementAt(point);
       if (measurement) changeMeasurements([...measurements, measurement]);
       else log("Щёлкните по дуге или окружности.", true);
       return;
@@ -5586,7 +5610,7 @@ export function mountCadEditor(container, { document: draft, onBack, onSaveDocum
         gesture = { type: "scale", start, pointerId: event.pointerId };
         update();
       } else if (tool !== "select" && tool !== "erase") {
-        const pickedPoint = tool.startsWith("notch") || tool === "measure-radius"
+        const pickedPoint = tool.startsWith("notch") || isArcMeasure(tool)
           ? point : toolPosition(point, event.altKey, event.shiftKey);
         if (tool === "rectangle" && pending.length && rectangleEditing) {
           cursor = pickedPoint;
@@ -5741,7 +5765,7 @@ export function mountCadEditor(container, { document: draft, onBack, onSaveDocum
     if (tool === "annotation-leader" && !leaderDraft && !gesture) leaderHover = leaderContact(location);
     if (gesture?.type === "scale" && gesture.parameters) {
       cursor = snap || location;
-    } else if ((picking || tool === "erase" || tool === "scale" || tool === "measure-radius") && gesture?.type !== "grip") {
+    } else if ((picking || tool === "erase" || tool === "scale" || isArcMeasure(tool)) && gesture?.type !== "grip") {
       cursor = location;
       clearSnapGuides();
     } else if (gesture?.type !== "grip") cursor = toolPosition(location, event.altKey, event.shiftKey);
@@ -6455,7 +6479,9 @@ export function mountCadEditor(container, { document: draft, onBack, onSaveDocum
         if (!moved.has(entity)) moved.set(entity, transform(entity, translate));
         return moved.get(entity);
       };
-      const moveMeasurements = items => items.map(item => ({ ...item, points: item.points.map(translate) }));
+      const moveMeasurements = items => items.map(item => item.arc
+        ? arcMeasurement({ ...item.arc, center: translate(item.arc.center) }, translate(item.labelPoint))
+        : { ...item, points: item.points.map(translate) });
       for (const snapshot of [...previous, ...future]) {
         const notes = snapshot.drawing.cadAnnotations?.map(annotation => ({ ...annotation, position: translate(annotation.position),
           ...(annotation.anchor ? { anchor: translate(annotation.anchor) } : {}) }));
@@ -6496,7 +6522,8 @@ export function mountCadEditor(container, { document: draft, onBack, onSaveDocum
         ...(checkSewing ? { pattern: { ...pattern, checkSewing: true } } : {}),
         ...(legend ? { partLegend: { ...legend, employeeComments: "" } } : {}),
         ...(mainDrawing ? { developer } : {}),
-        ...(sketchupDesign && savedAttachment ? { model3d: savedAttachment } : {}) }, { automatic });
+        ...(sketchupDesign && savedAttachment ? { model3d: savedAttachment } : {}) },
+      { automatic, selection: [...familyIds([...selected, ...selectedEdges.keys()])] });
       if (lifecycle.signal.aborted || result === false) return;
       if (existingPart && Array.isArray(result?.entities)) {
         adoptSavedPart(savedDrawing, result);
@@ -6512,7 +6539,13 @@ export function mountCadEditor(container, { document: draft, onBack, onSaveDocum
       savedName = name;
       savedModel3d = savedAttachment;
       if (fields.name.value.trim() === name) fields.name.value = name;
-      log(automatic ? "Изменения сохранены автоматически."
+      const sync = result?.sync;
+      if (sync) {
+        log(`Чертёж сохранён. Обновлено деталей — ${sync.parts}, раскладок — ${sync.layouts}.`
+          + (sync.repacked ? ` Автораскладка — ${sync.repacked}.` : "")
+          + (sync.review.length ? ` Проверьте раскладки — ${sync.review.join(" · ")}` : ""), Boolean(sync.review.length));
+      } else log(automatic && mainDrawing ? "Чертёж сохранён автоматически. Для обновления деталей нажмите «Сохранить главный чертёж»."
+        : automatic ? "Изменения сохранены автоматически."
         : layoutPart ? "Деталь обновлена в раскладке." : existingPart ? "Изменения детали сохранены в реестре."
         : mainDrawing ? "Главный чертёж сохранён." : "Чертёж сохранён.");
       if (result?.closeEditor) await onBack();
@@ -6679,7 +6712,22 @@ export function mountCadEditor(container, { document: draft, onBack, onSaveDocum
       if (event.type === "click" && event.detail <= 1) pickPairPart(part);
       return;
     }
-    if (event.type === "dblclick") void onEditSavedPart?.(part);
+    if (event.ctrlKey || event.metaKey) {
+      if (event.type !== "click" || running || gesture || offsetPreview || notchPreview) return;
+      const items = savedPartEntities(part).filter(canvasShows);
+      if (!items.length) return;
+      const ids = new Set(focusedSavedPart ? savedPartEntities().filter(canvasShows).map(item => item.id) : selected);
+      const remove = items.every(item => ids.has(item.id));
+      for (const item of items) {
+        if (remove) ids.delete(item.id);
+        else ids.add(item.id);
+      }
+      stopSavedPartFocus();
+      choose("select");
+      selectContour(ids);
+      if (ids.size) fit(selectedEntities());
+      canvas.focus({ preventScroll: true });
+    } else if (event.type === "dblclick") void onEditSavedPart?.(part);
     else if (event.detail <= 1) focusSavedPart(part);
   }
   savedPartsList?.addEventListener("click", handleSavedPartClick, listener);

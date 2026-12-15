@@ -1935,13 +1935,15 @@ function materialLimits() {
   return {
     minX: margin, minY: margin,
     maxX: nestingSettings?.lengthMm == null ? Infinity : nestingSettings.lengthMm - margin,
-    maxY: Math.min((nestingSettings?.widthMm ?? machine.height) - margin, machine.height - 0.01),
+    // Same 0.01 mm controller offset as validate_placed_parts, even on a narrower roll.
+    maxY: Math.min(nestingSettings?.widthMm ?? machine.height, machine.height) - margin - 0.01,
   };
 }
 
 function outsideMaterial(box, limits = materialLimits()) {
-  return Boolean(box && (box.minX < limits.minX - placementEpsilon || box.minY < limits.minY - placementEpsilon
-    || box.maxX > limits.maxX + placementEpsilon || box.maxY > limits.maxY + placementEpsilon));
+  const epsilon = 1e-7;
+  return Boolean(box && (box.minX < limits.minX - epsilon || box.minY < limits.minY - epsilon
+    || box.maxX > limits.maxX + epsilon || box.maxY > limits.maxY + epsilon));
 }
 
 function fieldNumber(id) {
@@ -5896,11 +5898,10 @@ function boundarySnap(placement, dx, dy, radius) {
   const snap = [null, null];
   const edges = [["minX", "maxX"], ["minY", "maxY"]];
   for (const part of placement.moving) {
-    if (!part.outlineBox) continue;
     for (const [axis, offset] of [dx, dy].entries()) {
       for (const edge of edges[axis]) {
         const value = placement.limits[edge];
-        const delta = value - (part.outlineBox[edge] + offset);
+        const delta = value - (part.box[edge] + offset);
         if (Math.abs(delta) <= radius && (!snap[axis] || Math.abs(delta) < Math.abs(snap[axis].delta))) {
           snap[axis] = { axis, value, delta };
         }

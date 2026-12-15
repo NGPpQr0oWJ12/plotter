@@ -2597,7 +2597,8 @@ class Handler(BaseHTTPRequestHandler):
             if params.get("mode") == "trash":
                 self.json_response(store.registry_trash())
             elif params.get("mode") == "drawing-parts":
-                self.json_response(store.drawing_parts(params.get("id"), params.get("sourceDrawingKey")))
+                self.json_response(store.drawing_parts(params.get("id"), params.get("sourceDrawingKey"),
+                                                       resolve_contours=True))
             elif params.get("mode") == "kit-layout":
                 try:
                     width, amount = float(params.get("widthMm", "")), int(params.get("quantity", ""))
@@ -2655,7 +2656,9 @@ class Handler(BaseHTTPRequestHandler):
         store = self.server.production
         verify = self.server.verify_production_layout
         if path == "/api/registry" and action in ("save", "move"):
-            result = store.save_registry(data, allow_3d=self.server.sketchup_design)
+            result = store.save_registry(data, allow_3d=self.server.sketchup_design, nest=self.server.nest)
+        elif path == "/api/registry" and action == "drawing-updates":
+            result = store.drawing_updates(data)
         elif path == "/api/registry" and action == "part-pairs":
             result = store.update_part_pairs(data)
         elif path == "/api/registry" and action == "move-selection":

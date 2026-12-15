@@ -575,6 +575,41 @@ def paths_by_part(paths):
     return groups
 
 
+def replace_placed_parts(draft, replacements):
+    """Keep the original angle and lower corner of each copy, including its notches."""
+    groups = paths_by_part(draft["paths"])
+    placed = {}
+    for number, paths in replacements.items():
+        old = groups.get(number)
+        if not old:
+            raise ValueError("В раскладке не найдена изменённая деталь.")
+        angle = old[0].get("partAngle", 0)
+        rotation = paths[0].get("partRotation") or old[0].get("partRotation")
+        cosine, sine = math.cos(math.radians(angle)), math.sin(math.radians(angle))
+        rotated = [{**path, "partNumber": number, "partAngle": angle,
+                    **({"partRotation": rotation} if rotation else {}),
+                    "points": [[x * cosine - y * sine, x * sine + y * cosine] for x, y in path["points"]]}
+                   for path in paths]
+        dx, dy = (min(point[axis] for path in old for point in path["points"])
+                  - min(point[axis] for path in rotated for point in path["points"]) for axis in (0, 1))
+        for path in rotated:
+            path["points"] = [[x + dx, y + dy] for x, y in path["points"]]
+        placed[number] = rotated
+    paths, excluded = [], []
+    skipped = set(draft["excluded"])
+    for i, path in enumerate(draft["paths"]):
+        number = path.get("partNumber")
+        if number in replacements:
+            if i in skipped:
+                raise ValueError("В раскладке есть отключённые резы изменённой детали.")
+            paths.extend(placed.pop(number, []))
+        else:
+            if i in skipped:
+                excluded.append(len(paths))
+            paths.append(path)
+    return validate_workspace({**draft, "paths": paths, "excluded": excluded})
+
+
 def same_part_geometry(originals, actual):
     if len(actual) != len(originals):
         return False
@@ -593,6 +628,74 @@ def same_part_geometry(originals, actual):
             if math.dist(rotated, (u - placed_x, v - placed_y)) > 10 * POINT_EPSILON_MM:
                 return False
     return True
+
+
+def prepare_part(entities, pattern):
+    if pattern and pattern["direction"] != "free":
+        if not any(item["layer"] == "Долевая" and item.get("reference") and item["type"] == "line"
+                   for item in entities):
+            raise ValueError("Для направленной ткани нужна линия долевой.")
+    prepared = prepare_design(entities)
+    if not any(path["closed"] for path in prepared["paths"]):
+        raise ValueError("Для детали выделите замкнутую кромку и её внутренние контуры.")
+    return prepared
+
+
+def drawing_selection(part, by_id, children, selection=None):
+    """Resolve saved contours, including a replacement still referenced by their notches."""
+    saved = {item["id"]: item for item in part["entities"]}
+    identifiers = selection or part["sourceEntityIds"]
+    sources = set(identifiers)
+    resolved = {}
+    for identifier in identifiers:
+        if identifier in by_id:
+            resolved[identifier] = by_id[identifier]
+            continue
+        previous = saved.get(identifier, {})
+        if not selection and previous.get("notch") and previous.get("parentId") in sources:
+            continue  # Deleted notch. Current children will be collected below.
+        parents = {by_id[item["id"]].get("parentId") for item in saved.values()
+                   if item.get("parentId") == identifier and item["id"] in by_id}
+        replacement = by_id.get(next(iter(parents))) if len(parents) == 1 else None
+        if (selection or not replacement or replacement["id"] in sources
+                or replacement.get("groupPath") != previous.get("groupPath")
+                or replacement["id"] in resolved):
+            raise ValueError("Не найден однозначный контур. Выделите деталь на чертеже для повторной привязки.")
+        resolved[replacement["id"]] = replacement
+    for identifier in list(resolved):
+        for child in children.get(identifier, ()):
+            resolved[child["id"]] = child
+    entities = []
+    for item in resolved.values():
+        entity = item.copy()
+        if entity.get("parentId") not in resolved:
+            entity.pop("parentId", None)
+        entities.append(entity)
+    return entities
+
+
+def drawing_part_change(part, by_id, children, selection=None):
+    entities = drawing_selection(part, by_id, children, selection)
+    prepared = prepare_part(entities, part.get("pattern"))
+    identifiers = [entity["id"] for entity in entities]
+    if (identifiers == part["sourceEntityIds"] and same_part_geometry(part["paths"], prepared["paths"])):
+        return None
+    entities, paths = center_part_geometry(entities, prepared)
+    changes = {"entities": entities, "paths": paths, "warnings": prepared["warnings"][:32],
+               "sourceEntityIds": identifiers}
+    if "cadAnnotations" in part:
+        changes["cadAnnotations"] = cad_annotations(part["cadAnnotations"], entities)
+    if part.get("pattern", {}).get("seamSignature"):
+        changes["pattern"] = {**part["pattern"], "checkSewing": True}
+    return changes
+
+
+def drawing_index(entities):
+    children = defaultdict(list)
+    for entity in entities:
+        if entity.get("parentId"):
+            children[entity["parentId"]].append(entity)
+    return {entity["id"]: entity for entity in entities}, children
 
 
 def legacy_part_selection_paths(part, entities_by_id):
@@ -1248,7 +1351,7 @@ class ProductionStore:
             if origin.get("sourceDrawingKey") == drawing["id"]:
                 yield {**part, **origin}
 
-    def drawing_parts(self, record_id=None, source_key=None):
+    def drawing_parts(self, record_id=None, source_key=None, *, resolve_contours=False):
         with self.connect() as db:
             drawing = None
             if record_id is not None:
@@ -1268,6 +1371,17 @@ class ProductionStore:
             if drawing and "sourceDrawingKey" not in drawing:
                 entries.extend({field: part[field] for field in ("id", "kind", "parent", "name", "revision", "sourceEntityIds")}
                                for part in self.legacy_drawing_parts(db, drawing, active_only=True))
+            if drawing and resolve_contours:
+                index = drawing_index(drawing["entities"])
+                for entry in entries:
+                    if all(identifier in index[0] for identifier in entry["sourceEntityIds"]):
+                        continue
+                    part = self.registry_record(db, entry["id"])
+                    try:
+                        selection = drawing_selection({**part, **entry}, *index)
+                    except ValueError:
+                        continue
+                    entry["sourceEntityIds"] = [entity["id"] for entity in selection]
             self.add_pair_summaries(db, entries)
             return {"entries": sorted(entries, key=lambda entry: (entry["name"].casefold(), entry["id"]))}
 
@@ -1362,7 +1476,54 @@ class ProductionStore:
                 raise WorkspaceConflict("Сначала восстановите папку назначения из корзины.")
             parent = folder["parent"]
 
-    def save_registry(self, payload, *, allow_3d=False):
+    def drawing_updates(self, payload):
+        links = self.drawing_parts(payload.get("id"), payload.get("sourceDrawingKey"))["entries"]
+        index = drawing_index(validate_design(payload.get("entities")))
+        updates = []
+        with self.connect() as db:
+            old = self.registry_record(db, payload["id"]) if payload.get("id") else None
+            if old:
+                check_revision(payload.get("revision"), old["revision"])
+            before = {item["id"]: item for item in old["entities"]} if old else {}
+            for link in links:
+                part = self.registry_record(db, link["id"])
+                check_revision(link["revision"], part["revision"])
+                part["sourceEntityIds"] = link["sourceEntityIds"]
+                item = {field: part[field] for field in ("id", "revision", "name", "parent")}
+                try:
+                    changes = drawing_part_change(part, *index)
+                except ValueError as error:
+                    updates.append({**item, "error": str(error)})
+                    continue
+                if changes:
+                    matched = same_part_geometry(part["paths"], legacy_part_selection_paths(part, before))
+                    updates.append({**item, "matched": matched,
+                                    "relinked": changes["sourceEntityIds"] != part["sourceEntityIds"]})
+        return {"entries": updates}
+
+    def sync_drawing_parts(self, db, drawing, requests, nest):
+        index = drawing_index(drawing["entities"])
+        changed = {}
+        for request in requests:
+            part = self.registry_record(db, object_value(request).get("id"))
+            check_revision(request.get("revision"), part["revision"])
+            if (part["kind"] != "part" or part["id"] in changed or self.registry_entry_in_trash(db, part["id"])
+                    or part.get("sourceDrawingKey") != drawing["sourceDrawingKey"]):
+                raise WorkspaceConflict("Проверьте связь детали с главным чертежом.")
+            selection = registry_source_entity_ids(request["selection"]) if "selection" in request else None
+            changes = drawing_part_change(part, *index, selection)
+            if changes:
+                changed[part["id"]] = changes
+        layouts = self.linked_kit_layouts(db, changed) if changed else []
+        for identifier, changes in changed.items():
+            db.execute("UPDATE registry SET revision=revision+1, data=json_patch(data, ?) WHERE id=?",
+                       (encode({**changes, "updatedAt": drawing["updatedAt"]}), identifier))
+        result = {"parts": len(changed), "layouts": 0, "repacked": 0, "review": []}
+        if changed:
+            self.update_linked_layouts(db, layouts, changed, nest, result)
+        return result
+
+    def save_registry(self, payload, *, allow_3d=False, nest=None):
         record_id = payload.get("id")
         parent = payload.get("parent")
         moving = payload.get("action") == "move"
@@ -1417,13 +1578,7 @@ class ProductionStore:
                     pattern = payload.get("pattern", old.get("pattern") if old else None)
                     if pattern:
                         data["pattern"] = pattern_record(pattern)
-                        if data["pattern"]["direction"] != "free":
-                            if not any(item["layer"] == "Долевая" and item.get("reference") and item["type"] == "line"
-                                       for item in entities):
-                                raise ValueError("Для направленной ткани нужна линия долевой.")
-                    prepared = prepare_design(entities)
-                    if not any(path["closed"] for path in prepared["paths"]):
-                        raise ValueError("Для детали выделите замкнутую кромку и её внутренние контуры.")
+                    prepared = prepare_part(entities, data.get("pattern"))
                     data.update(paths=prepared["paths"], warnings=prepared["warnings"][:32])
             if kind == "drawing":
                 if "developer" in payload:
@@ -1484,6 +1639,13 @@ class ProductionStore:
             entry = self.registry_record(db, record_id)
             if kind == "kit":
                 entry["members"] = self.active_kit_members(entry, self.registry_subtree(db, include_archived=True))
+            if "updateParts" in payload:
+                requests = payload["updateParts"]
+                if (kind != "drawing" or "entities" not in payload or "sourceDrawingKey" not in entry
+                        or not isinstance(requests, list) or len(requests) > MAX_ENTITIES):
+                    raise ValueError("Проверьте список деталей главного чертежа.")
+                entry["sync"] = self.sync_drawing_parts(db, entry, requests,
+                                                        nest if payload.get("repack") is True else None)
             return {**entry, **self.model_attachment(db, record_id)}
 
     def active_registry_selection_roots(self, db, selection):
@@ -2012,6 +2174,120 @@ class ProductionStore:
             draft = restore_part_labels(draft, paths, refresh=True)
             db.execute("INSERT INTO kit_layouts VALUES (?, ?, ?, 1, ?, ?)",
                        (copied_kit["id"], slot["width_mm"], amount, copied_basis, encode(draft)))
+
+    def linked_kit_layouts(self, db, changed):
+        rows = db.execute("""
+            SELECT DISTINCT kit_id FROM kit_layouts JOIN registry ON registry.id=kit_id,
+                json_each(registry.data, '$.members') AS member
+            WHERE json_extract(member.value, '$.id') IN (SELECT value FROM json_each(?))
+        """, (encode(list(changed)),)).fetchall()
+        layouts = []
+        for row in rows:
+            if self.registry_entry_in_trash(db, row["kit_id"]):
+                continue
+            kit = self.layout_kit(db, row["kit_id"])
+            if any(member["id"] in changed for member in kit["members"]):
+                layouts.append((kit, self.kit_layout_basis(db, kit)))
+        return layouts
+
+    def verify_updated_layout(self, draft, width, nest, *, source=None):
+        def verify(workspace):
+            if source is not None:
+                check_kit_geometry(source, workspace)
+            settings = workspace["optimization"].get("nesting", {})
+            length = settings.get("lengthMm")
+            if length and any(x > length - settings["marginMm"] + 1e-7
+                              for path in workspace["paths"] for x, _ in path["points"]):
+                raise ValueError("Детали выходят за заданную длину полотна.")
+            (self.layout_metrics or verify_arrangement)(workspace, width)
+
+        try:
+            verify(draft)
+            return draft, False
+        except ValueError:
+            if not nest or not width or draft["excluded"]:
+                raise
+        settings = draft["optimization"].get("nesting", {})
+        if settings.get("widthMm") != width:
+            raise ValueError("Проверьте ширину полотна в раскладке.")
+        packed = nest({**settings, "paths": draft["paths"]})
+        candidate = validate_workspace({**draft, "paths": packed["paths"]})
+        verify(candidate)
+        return candidate, True
+
+    def update_linked_layouts(self, db, layouts, changed, nest, result):
+        for kit, old_basis in layouts:
+            basis = self.kit_layout_basis(db, kit)
+            slots = db.execute("SELECT * FROM kit_layouts WHERE kit_id=? AND basis=?",
+                               (kit["id"], old_basis)).fetchall()
+            for slot in slots:
+                width, amount = slot["width_mm"], slot["quantity"]
+                records = {}
+                source = self.expand_parts(db, kit["members"], amount, part_records=records)
+                replacements = {n: paths for n, paths in paths_by_part(source).items() if records[n]["id"] in changed}
+                try:
+                    draft = replace_placed_parts(json.loads(slot["data"]), replacements)
+                    draft, repacked = self.verify_updated_layout(draft, width, nest, source=source)
+                except ValueError as error:
+                    # The old basis no longer matches. It cannot seed a cut or be exported.
+                    result["review"].append(f'{kit["name"]} ({width:g} мм, ×{amount}): {error}')
+                    continue
+                draft["source"]["filename"] = self.kit_layout_filename(kit, basis, amount)
+                db.execute("UPDATE kit_layouts SET basis=?, revision=revision+1, data=? "
+                           "WHERE kit_id=? AND width_mm=? AND quantity=?",
+                           (basis, encode(draft), kit["id"], width, amount))
+                result["layouts"] += 1
+                result["repacked"] += repacked
+        self.update_linked_drafts(db, changed, nest, result)
+
+    def update_linked_drafts(self, db, changed, nest, result):
+        rows = db.execute("""
+            SELECT cuts.* FROM cuts JOIN orders ON orders.id=cuts.order_id
+            WHERE orders.published=0 AND cuts.status='pending'
+              AND COALESCE(json_extract(orders.data, '$.deleted'), 0)=0
+              AND EXISTS (SELECT 1 FROM json_each(cuts.data, '$.partRegistryIds') AS part
+                          WHERE part.value IN (SELECT value FROM json_each(?)))
+        """, (encode(list(changed)),)).fetchall()
+        orders = set()
+        for row in rows:
+            cut = row_data(row)
+            previous = self.find_workspace(db, cut["id"], "design")
+            if not previous or cut.get("released"):
+                continue
+            draft = previous["workspace"]
+            original = paths_by_part(draft["paths"])
+            replacements = {}
+            for number, identifier in cut["partRegistryIds"].items():
+                if identifier not in changed:
+                    continue
+                number = int(number)
+                paths = self.expand_parts(db, [{"id": identifier, "quantity": 1}])
+                if original.get(number) and "partDisplayNumber" in original[number][0]:
+                    for path in paths:
+                        path["partDisplayNumber"] = original[number][0]["partDisplayNumber"]
+                replacements[number] = paths
+            try:
+                draft = replace_placed_parts(draft, replacements)
+            except ValueError as error:
+                result["review"].append(f'{cut["name"]}: {error}')
+                continue
+            prepared = False
+            try:
+                if cut.get("prepared"):
+                    check_composition(draft, cut)
+                    draft, repacked = self.verify_updated_layout(draft, cut["widthMm"], nest)
+                    result["repacked"] += repacked
+                    prepared = True
+                result["layouts"] += 1
+            except ValueError as error:
+                result["review"].append(f'{cut["name"]}: {error}')
+            record = self.put_workspace(db, cut["id"], "design", draft, previous)
+            data = cut_data(cut, prepared=prepared)
+            db.execute("UPDATE cuts SET revision=revision+1, data=? WHERE id=?", (encode(data), cut["id"]))
+            db.execute("DELETE FROM workspaces WHERE cut_id=? AND mode IN ('operator','demo')", (cut["id"],))
+            self.refresh_cut_statistics(db, {**cut, **data}, "design", record)
+            orders.add(cut["order_id"])
+        db.executemany("UPDATE orders SET revision=revision+1 WHERE id=?", ((identifier,) for identifier in orders))
 
     def preserve_centered_kit_layouts(self, db, previous_part):
         kits = db.execute("SELECT DISTINCT registry.* FROM registry JOIN kit_layouts ON kit_layouts.kit_id=registry.id, "

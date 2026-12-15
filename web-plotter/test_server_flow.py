@@ -348,6 +348,28 @@ class ServerFlowTests(unittest.TestCase):
         self.request("/api/registry", {**part, "action": "trash"})
         self.assertEqual(linked(f"id={drawing['id']}"), [])
 
+    def test_drawing_sync_previews_then_repacks_colliding_kit_copies(self):
+        entity = {"id": "panel", "layer": "0", "type": "polyline", "closed": True,
+                  "points": [[0, 0], [40, 0], [40, 30], [0, 30]]}
+        base = {"action": "save", "entities": [entity], "sourceDrawingKey": "d" * 32}
+        drawing = self.request("/api/registry", {**base, "kind": "drawing", "name": "Источник"})
+        part = self.request("/api/registry", {**base, "kind": "part", "name": "Деталь", "sourceEntityIds": ["panel"]})
+        kit = self.server.production.save_registry({"kind": "kit", "name": "Комплект",
+                                                    "members": [{"id": part["id"], "quantity": 2}]})
+        draft = self.server.production.kit_layout(kit["id"], 1390, 1)
+        for path in draft["workspace"]["paths"]:
+            path["points"] = [[x + 50 * path["partNumber"], y + 20] for x, y in path["points"]]
+        self.request("/api/registry", {**draft, "action": "save-kit-layout"})
+        drawing["entities"][0]["points"][1][0] = 100
+        drawing["entities"][0]["points"][2][0] = 100
+        updates = self.request("/api/registry", {**drawing, "action": "drawing-updates"})["entries"]
+        self.assertEqual([update["id"] for update in updates], [part["id"]])
+        result = self.request("/api/registry", {**drawing, "action": "save", "updateParts": updates, "repack": True})
+        self.assertEqual(result["sync"], {"parts": 1, "layouts": 1, "repacked": 1, "review": []})
+        updated = self.server.production.kit_layout(kit["id"], 1390, 1)
+        self.assertTrue(updated["valid"])
+        self.server.verify_production_layout(updated["workspace"], 1390)
+
     def test_cutting_map_download_requires_current_saved_one_kit_layout(self):
         contour = {"id": "outline", "layer": "0", "type": "polyline", "closed": True,
                    "points": [[0, 0], [400, 0], [400, 300], [0, 300]]}

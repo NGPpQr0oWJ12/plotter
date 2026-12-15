@@ -844,9 +844,15 @@ def validate_placed_parts(paths, *, width, margin, gap):
     boundaries = []
     for part in _identified_parts(source):
         box = part.box
-        if min(box.min_x, box.min_y) < margin - GEOMETRY_EPSILON or (
-                box.max_y + COORDINATE_OFFSET_MM > width - margin + GEOMETRY_EPSILON):
-            raise PlotterError(f"Деталь {part.number} выходит за границы полотна.")
+        overflow, edge = max((margin - box.min_x, "у начала рулона"),
+                             (margin - box.min_y, "у края Y = 0"),
+                             (box.max_y + COORDINATE_OFFSET_MM - width + margin, "по ширине"))
+        if overflow > GEOMETRY_EPSILON:
+            label = source[part.indices[0]].part_display_number or part.number
+            amount = f"{overflow:.3f}".rstrip("0").rstrip(".").replace(".", ",")
+            if amount == "0":
+                amount = "менее 0,001"
+            raise PlotterError(f"Деталь {label} выходит за границы полотна {edge} на {amount} мм.")
         closed = [source[index] for index in part.indices if source[index].closed]
         if not closed:
             raise PlotterError(f"У детали {part.number} нет замкнутого контура.")
