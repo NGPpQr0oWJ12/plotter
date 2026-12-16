@@ -180,7 +180,7 @@ def _entity(entity):
         clean.update(point=_point(entity.get("point")), reference=True)
     elif kind == "line":
         start, end = _point(entity.get("start")), _point(entity.get("end"))
-        if math.dist(start, end) <= POINT_EPSILON_MM:
+        if start == end or (clean.get("notch") and math.dist(start, end) <= POINT_EPSILON_MM):
             raise CadDesignError("Длина линии слишком мала.")
         clean.update(start=start, end=end)
         count = 2
@@ -772,6 +772,32 @@ def _cut_point(raw):
     return [round(float(raw[0]), 6), round(float(raw[1]), 6)]
 
 
+def _micro_segment_ids(entities):
+    """Keep sub-precision straight segments in the document, outside geometry operations."""
+    parents = {item["parentId"] for item in entities if "parentId" in item}
+    ignored = set()
+    for item in entities:
+        if item.get("notch") or item["id"] in parents:
+            continue
+        if item["type"] == "line":
+            a, b = item["start"], item["end"]
+        elif (item["type"] == "polyline" and not item["closed"] and len(item["points"]) == 2
+              and not any(item.get("bulges", []))):
+            a, b = item["points"]
+        else:
+            continue
+        length = math.dist(a, b)
+        # Rounding both endpoints can shorten a segment by at most sqrt(2) grid steps.
+        if length > 3 * POINT_EPSILON_MM:
+            continue
+        # Compare integer grid coordinates to avoid cancellation away from the origin.
+        steps = sum(abs(round(x / POINT_EPSILON_MM) - round(y / POINT_EPSILON_MM))
+                    for x, y in zip(_cut_point(a), _cut_point(b)))
+        if length <= POINT_EPSILON_MM or steps <= 1:
+            ignored.add(item["id"])
+    return ignored
+
+
 def _path(entity, budget=MAX_POINTS, *, tolerance=CURVE_TOLERANCE_MM):
     points = []
     try:
@@ -823,10 +849,8 @@ def prepare_design(entities):
     cut_entities = [entity for entity in entities if entity["id"] not in references and entity.get("parentId") not in references]
     # Filter before sampling so repaired path indices still refer to the correct sources.
     parents = {entity["id"]: entity["parentId"] for entity in cut_entities if entity.get("parentId")}
-    notch_parents = set(parents.values())
-    cut_entities = [entity for entity in cut_entities
-                    if entity["type"] != "line" or entity.get("notch") or entity["id"] in notch_parents
-                    or math.dist(_cut_point(entity["start"]), _cut_point(entity["end"])) > POINT_EPSILON_MM]
+    ignored = _micro_segment_ids(cut_entities)
+    cut_entities = [entity for entity in cut_entities if entity["id"] not in ignored]
     try:
         paths = _cut_paths(cut_entities, DESIGN_CURVE_TOLERANCE_MM)
     except _CurveDetailLimit:
@@ -4533,6 +4557,42 @@ def edit_design(entities, operation, options, *, notch_inside_only=False):
     entities = validate_design(entities)
     if not isinstance(options, dict):
         raise CadDesignError("Неверные параметры операции с чертежом.")
+    ignored = _micro_segment_ids(entities)
+    if not ignored:
+        return _edit_geometry(entities, operation, options, notch_inside_only=notch_inside_only)
+
+    # Explicit deletion still works, but a collapsed line must never act as a cutter.
+    options = dict(options)
+    removed = set()
+    for field in ("ids", "cutterIds", "removeIds"):
+        ids = options.get(field)
+        if not isinstance(ids, list) or len(ids) > MAX_ENTITIES or not all(isinstance(i, str) for i in ids):
+            continue
+        options[field] = [i for i in ids if i not in ignored]
+        if operation == "split-intersections" and field == "removeIds":
+            removed = ignored.intersection(ids)
+            if removed and not options[field] and not any(k in options for k in ("id", "edgeIndex", "point", "removeSpan")):
+                return {"entities": [e for e in entities if e["id"] not in removed], "changed": True,
+                        "selectedIds": [], "selectedEdgeIndex": None, "warnings": []}
+
+    active = [e for e in entities if e["id"] not in ignored]
+    reply = _edit_geometry(active, operation, options, notch_inside_only=notch_inside_only)
+    if "entities" in reply:
+        # Restore the original order in one pass, including for no-op edits.
+        edited = iter(reply["entities"])
+        merged = []
+        for item in entities:
+            if item["id"] in ignored:
+                if item["id"] not in removed:
+                    merged.append(item)
+            elif (replacement := next(edited, None)) is not None:
+                merged.append(replacement)
+        merged.extend(edited)
+        reply["entities"] = validate_design(merged)
+    return reply
+
+
+def _edit_geometry(entities, operation, options, *, notch_inside_only):
     by_id = {entity["id"]: entity for entity in entities}
     warnings = []
     diagnostics = []

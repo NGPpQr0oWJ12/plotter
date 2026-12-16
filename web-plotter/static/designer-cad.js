@@ -63,6 +63,30 @@ const dot = (a, b) => a[0] * b[0] + a[1] * b[1];
 const cross = (a, b) => a[0] * b[1] - a[1] * b[0];
 const norm = p => Math.hypot(...p);
 const distance = (a, b) => norm(sub(a, b));
+
+// Match designer_cad._micro_segment_ids before hit testing, snapping and group selection.
+function microSegmentIds(entities) {
+  const parents = new Set(entities.map(item => item.parentId).filter(Boolean));
+  const ignored = new Set();
+  const precision = CONTOUR_EXACT_ENDPOINT_TOLERANCE_MM;
+  const grid = value => Math.round(Number(value.toFixed(6)) / precision);
+  for (const item of entities) {
+    if (item.notch || parents.has(item.id)) continue;
+    let a, b;
+    if (item.type === "line") {
+      a = item.start;
+      b = item.end;
+    } else if (item.type === "polyline" && !item.closed && item.points.length === 2 && !item.bulges?.some(Boolean)) {
+      [a, b] = item.points;
+    } else continue;
+    const length = distance(a, b);
+    if (length > 3 * precision) continue;
+    const steps = Math.abs(grid(a[0]) - grid(b[0])) + Math.abs(grid(a[1]) - grid(b[1]));
+    if (length <= precision || steps <= 1) ignored.add(item.id);
+  }
+  return ignored;
+}
+
 const mix = (a, b, t) => add(a, mul(sub(b, a), t));
 const angle = p => Math.atan2(p[1], p[0]) / DEG;
 const positiveAngle = degrees => ((degrees % 360) + 360) % 360;
@@ -1231,6 +1255,7 @@ export function mountCadEditor(container, { document: draft, onBack, onSaveDocum
     ...(draft?.patterns ? { patterns: draft.patterns } : {}) };
   let current = initial;
   let byId = new Map(current.entities.map(entity => [entity.id, entity]));
+  let ignoredSegments = microSegmentIds(current.entities);
   let activeGroup = [];
   const canvasLayers = new Set(Object.keys(CANVAS_LAYERS));
   let saved = initial;
@@ -1570,7 +1595,7 @@ export function mountCadEditor(container, { document: draft, onBack, onSaveDocum
   }
 
   function canvasShows(entity) {
-    if (!entity) return false;
+    if (!entity || ignoredSegments.has(entity.id)) return false;
     return canvasLayers.has(entity.reference || entity.type === "point" ? "guides" : entity.notch ? "notches" : "cut");
   }
 
@@ -1740,6 +1765,7 @@ export function mountCadEditor(container, { document: draft, onBack, onSaveDocum
     clearRepairDiagnostics();
     current = state;
     byId = new Map(current.entities.map(entity => [entity.id, entity]));
+    ignoredSegments = microSegmentIds(current.entities);
     if (focusedSavedPart) updateSavedPartDetails(savedPartEntities());
     else if (savedPartSelection.size) updateSavedPartRows();
     while (activeGroup.length && !current.entities.some(inActiveGroup)) activeGroup = activeGroup.slice(0, -1);

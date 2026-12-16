@@ -14,6 +14,17 @@ def quick_trim(entities, stroke, tolerance=0.25):
 
 
 class QuickTrimTests(unittest.TestCase):
+    def test_quick_trim_ignores_collapsed_lines_but_keeps_them_in_the_group(self):
+        micro = line("micro", [0, 0], [0.000001, 0.0000000134], groupPath=["detail"])
+        target = line("target", [0, 0], [20, 0], groupPath=["detail"])
+        options = {"stroke": [[0, 0]], "tolerance": 0.1, "preserveIntersections": True, "groupPath": ["detail"]}
+        result = edit_design([micro, target], "trim-quick", options)
+        self.assertTrue(result["changed"])
+        self.assertEqual(result["entities"], [micro])
+        again = edit_design([micro], "trim-quick", options)
+        self.assertFalse(again["changed"])
+        self.assertEqual(again["entities"], [micro])
+
     def test_click_persists_intersection_segments_and_selects_hit_span_once(self):
         target = line("target", [0, 0], [20, 0], "cut", groupPath=["detail"])
         fixtures = [

@@ -83,6 +83,7 @@ $files = @(
     'web-plotter/test_controller.py',
     'web-plotter/test_cut_plan.py',
     'web-plotter/test_cad_arc_measure.mjs',
+    'web-plotter/test_cad_micro_segments.mjs',
     'web-plotter/test_demo_cut_navigation.mjs',
     'web-plotter/test_demo_manual_motion.py',
     'web-plotter/test_designer_cad.py',
