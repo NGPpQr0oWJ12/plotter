@@ -29,6 +29,23 @@ class ProductionTests(unittest.TestCase):
         self.kit = self.store.save_registry({"kind": "kit", "name": "Сиденья", "members": [self.member(self.part, 2)]})
         self.order = self.store.save_order({"number": "260550", "modelId": self.model["id"], "quantity": 2})
 
+    def test_save_part_with_micro_lines_keeps_the_outline_and_notches(self):
+        micro = {"type": "line", "start": [0, 0], "end": [0.000001, 0.0000000134]}
+        outline = self.part["entities"][0]
+        notch = {"id": "mark", "type": "line", "start": [0, 5], "end": [3, 5],
+                 "notch": True, "parentId": outline["id"]}
+        entities = [dict(micro, id="a"), outline, dict(micro, id="b"), notch]
+        payload = {"kind": "part", "name": "Контур", "entities": entities}
+        part = self.store.save_registry(payload)
+        self.assertEqual(len(part["paths"]), 2)
+        self.assertEqual(sum(path["closed"] for path in part["paths"]), 1)
+        self.assertEqual(sum(bool(path.get("notch")) for path in part["paths"]), 1)
+        self.assertEqual([item["id"] for item in part["entities"]], ["a", outline["id"], "b", "mark"])
+        again = self.store.save_registry(dict(payload, name="Копия", entities=part["entities"]))
+        self.assertEqual(again["paths"], part["paths"])
+        with self.assertRaisesRegex(ValueError, "замкнутую кромку"):
+            self.store.save_registry(dict(payload, entities=[entities[0]]))
+
     @staticmethod
     def member(record, quantity=1):
         return {"id": record["id"], "quantity": quantity}
