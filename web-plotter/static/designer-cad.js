@@ -64,12 +64,44 @@ const cross = (a, b) => a[0] * b[1] - a[1] * b[0];
 const norm = p => Math.hypot(...p);
 const distance = (a, b) => norm(sub(a, b));
 
+function isMicroSegment(a, b) {
+  const precision = CONTOUR_EXACT_ENDPOINT_TOLERANCE_MM;
+  const length = distance(a, b);
+  if (length > 3 * precision) return false;
+  const grid = value => Math.round(Number(value.toFixed(6)) / precision);
+  const steps = Math.abs(grid(a[0]) - grid(b[0])) + Math.abs(grid(a[1]) - grid(b[1]));
+  return length <= precision || steps <= 1;
+}
+
+function* microEdges(item) {
+  if (item.type === "line") {
+    if (isMicroSegment(item.start, item.end)) yield JSON.stringify([item.start, item.end]);
+  } else if (item.type === "polyline") {
+    const points = item.points;
+    for (let i = 0; i < points.length - Number(!item.closed); i++) {
+      const a = points[i], b = points[(i + 1) % points.length];
+      if (!item.bulges?.[i] && isMicroSegment(a, b)) yield JSON.stringify([a, b]);
+    }
+  }
+}
+
+function createsMicroSegment(entities, originals) {
+  for (const item of entities) {
+    const original = originals.get(item.id);
+    if (original === item || !["line", "polyline"].includes(item.type)) continue;
+    let existing;
+    for (const key of microEdges(item)) {
+      existing ??= new Set(original ? microEdges(original) : []);
+      if (!existing.has(key)) return true;
+    }
+  }
+  return false;
+}
+
 // Match designer_cad._micro_segment_ids before hit testing, snapping and group selection.
 function microSegmentIds(entities) {
   const parents = new Set(entities.map(item => item.parentId).filter(Boolean));
   const ignored = new Set();
-  const precision = CONTOUR_EXACT_ENDPOINT_TOLERANCE_MM;
-  const grid = value => Math.round(Number(value.toFixed(6)) / precision);
   for (const item of entities) {
     if (item.notch || parents.has(item.id)) continue;
     let a, b;
@@ -79,10 +111,7 @@ function microSegmentIds(entities) {
     } else if (item.type === "polyline" && !item.closed && item.points.length === 2 && !item.bulges?.some(Boolean)) {
       [a, b] = item.points;
     } else continue;
-    const length = distance(a, b);
-    if (length > 3 * precision) continue;
-    const steps = Math.abs(grid(a[0]) - grid(b[0])) + Math.abs(grid(a[1]) - grid(b[1]));
-    if (length <= precision || steps <= 1) ignored.add(item.id);
+    if (isMicroSegment(a, b)) ignored.add(item.id);
   }
   return ignored;
 }
@@ -2202,7 +2231,12 @@ export function mountCadEditor(container, { document: draft, onBack, onSaveDocum
   }
 
   function commit(entities, { warnings = current.warnings, ids = selected, amend = false, nextMeasurements = measurements,
-    patterns = current.patterns, nextAnnotations = current.cadAnnotations } = {}) {
+    patterns = current.patterns, nextAnnotations = current.cadAnnotations, importing = false } = {}) {
+    if (!importing && createsMicroSegment(entities, byId)) {
+      log("Правка создаёт отрезок меньше точности резки. Измените размер или положение точки.", true);
+      update();
+      return false;
+    }
     if (!amend) rememberEdit();
     copyArray = null;
     arrayInput = "";
@@ -2217,6 +2251,7 @@ export function mountCadEditor(container, { document: draft, onBack, onSaveDocum
     updateWarnings(warnings);
     update();
     if (model3d?.state?.cadLinks) trackLinkedEdits(oldEntities);
+    return true;
   }
 
   function choose(next) {
@@ -5198,7 +5233,7 @@ export function mountCadEditor(container, { document: draft, onBack, onSaveDocum
     const copies = buildCopies(source, 1, transformAt);
     if (!copies) return;
     choose("select");
-    commit([...base.entities, ...copies.entities], { ids: copies.ids });
+    if (!commit([...base.entities, ...copies.entities], { ids: copies.ids })) return;
     copyArray = { source, base, transformAt };
     update();
   }
@@ -5225,8 +5260,7 @@ export function mountCadEditor(container, { document: draft, onBack, onSaveDocum
         const { source, base, transformAt } = copyArray;
         const divide = (command[1] || command[4]) === "/";
         const copies = buildCopies(source, count, index => transformAt(divide ? index / count : index), base.entities);
-        if (copies) {
-          commit([...base.entities, ...copies.entities], { amend: true, ids: copies.ids, warnings: base.warnings });
+        if (copies && commit([...base.entities, ...copies.entities], { amend: true, ids: copies.ids, warnings: base.warnings })) {
           copyArray = { source, base, transformAt };
           log(`Создано копий: ${count}.`);
         }
@@ -6810,7 +6844,7 @@ export function mountCadEditor(container, { document: draft, onBack, onSaveDocum
       const { entities, warnings = [], diagnostics = [], diagnosticIds = [], repairSummary } = imported;
       fields.name.value = imported.name || file.name.replace(/\.[^.]+$/, "");
       choose("select");
-      commit(entities, { warnings, ids: [], nextMeasurements: [], nextAnnotations: [] });
+      commit(entities, { warnings, ids: [], nextMeasurements: [], nextAnnotations: [], importing: true });
       fit();
       views.warnings.open = !views.warnings.hidden;
       const summary = [`Импортировано объектов: ${entities.length}`, repairSummary].filter(Boolean).join(". ");
