@@ -768,13 +768,17 @@ def _closed(entity):
             or entity["type"] == "ellipse" and abs(entity["sweep"]) == 360)
 
 
+def _cut_point(raw):
+    return [round(float(raw[0]), 6), round(float(raw[1]), 6)]
+
+
 def _path(entity, budget=MAX_POINTS, *, tolerance=CURVE_TOLERANCE_MM):
     points = []
     try:
         for index, raw in enumerate(_path_points(entity, tolerance), start=1):
             if index > budget:
                 raise _CurveDetailLimit("После построения кривых в чертеже слишком много точек.")
-            point = [round(float(raw[0]), 6), round(float(raw[1]), 6)]
+            point = _cut_point(raw)
             if not points or math.dist(points[-1], point) > POINT_EPSILON_MM:
                 points.append(_point(point))
     except (ezdxf.DXFError, ArithmeticError, IndexError) as error:
@@ -817,6 +821,12 @@ def prepare_design(entities):
     entities = validate_design(entities)
     references = {entity["id"] for entity in entities if entity.get("reference")}
     cut_entities = [entity for entity in entities if entity["id"] not in references and entity.get("parentId") not in references]
+    # Filter before sampling so repaired path indices still refer to the correct sources.
+    parents = {entity["id"]: entity["parentId"] for entity in cut_entities if entity.get("parentId")}
+    notch_parents = set(parents.values())
+    cut_entities = [entity for entity in cut_entities
+                    if entity["type"] != "line" or entity.get("notch") or entity["id"] in notch_parents
+                    or math.dist(_cut_point(entity["start"]), _cut_point(entity["end"])) > POINT_EPSILON_MM]
     try:
         paths = _cut_paths(cut_entities, DESIGN_CURVE_TOLERANCE_MM)
     except _CurveDetailLimit:
@@ -830,7 +840,6 @@ def prepare_design(entities):
         if path["closed"] and path.get("notch") is False:
             path.pop("notch")
     source_ids = [[cut_entities[index]["id"] for index in indices] for indices in repaired.sources]
-    parents = {entity["id"]: entity["parentId"] for entity in cut_entities if entity.get("parentId")}
     if parents:
         contours = defaultdict(list)
         bindings = {}

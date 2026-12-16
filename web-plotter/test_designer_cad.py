@@ -28,6 +28,18 @@ def square_edges(prefix, x=0):
 
 
 class DesignerCadTests(unittest.TestCase):
+    def test_cut_skips_only_lines_collapsing_at_cut_precision(self):
+        micro = line("micro", [0, 0], [0.000001, 0.0000000134])
+        notch = {**line("mark", [0, 10], [3, 10]), "notch": True, "parentId": "outline"}
+        short = line("short", [50, 0], [50.001, 0])
+        expected = prepare_design([square(), notch, short])
+        self.assertIn(["short"], expected["sourceIds"])
+        self.assertEqual(prepare_design([micro, square(), notch, short]), expected)
+        with self.assertRaisesRegex(CadDesignError, "вырождается"):
+            prepare_design([square(), {**micro, "notch": True}])
+        with self.assertRaisesRegex(CadDesignError, "вырождается"):
+            prepare_design([micro, {**notch, "parentId": "micro"}])
+
     def test_fillet_two_straight_entities_creates_a_tangent_arc_in_the_closed_cut(self):
         scope = {"layer": "Крой", "groupPath": ["detail"]}
         a = {**line("a", [0, 0], [0, 20]), **scope}
