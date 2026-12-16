@@ -4,7 +4,7 @@ from bisect import bisect_left, bisect_right
 from collections import Counter, defaultdict, deque
 from codecs import BOM_UTF8
 from io import BytesIO, TextIOWrapper
-from itertools import groupby, islice, pairwise
+from itertools import accumulate, groupby, islice, pairwise
 import math
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -772,6 +772,17 @@ def _cut_point(raw):
     return [round(float(raw[0]), 6), round(float(raw[1]), 6)]
 
 
+def _micro_segment(a, b):
+    length = math.dist(a, b)
+    # Rounding both endpoints can shorten a segment by at most sqrt(2) grid steps.
+    if length > 3 * POINT_EPSILON_MM:
+        return False
+    # Compare integer grid coordinates to avoid cancellation away from the origin.
+    steps = sum(abs(round(x / POINT_EPSILON_MM) - round(y / POINT_EPSILON_MM))
+                for x, y in zip(_cut_point(a), _cut_point(b)))
+    return length <= POINT_EPSILON_MM or steps <= 1
+
+
 def _micro_segment_ids(entities):
     """Keep sub-precision straight segments in the document, outside geometry operations."""
     parents = {item["parentId"] for item in entities if "parentId" in item}
@@ -786,25 +797,32 @@ def _micro_segment_ids(entities):
             a, b = item["points"]
         else:
             continue
-        length = math.dist(a, b)
-        # Rounding both endpoints can shorten a segment by at most sqrt(2) grid steps.
-        if length > 3 * POINT_EPSILON_MM:
-            continue
-        # Compare integer grid coordinates to avoid cancellation away from the origin.
-        steps = sum(abs(round(x / POINT_EPSILON_MM) - round(y / POINT_EPSILON_MM))
-                    for x, y in zip(_cut_point(a), _cut_point(b)))
-        if length <= POINT_EPSILON_MM or steps <= 1:
+        if _micro_segment(a, b):
             ignored.add(item["id"])
     return ignored
 
 
-def _path(entity, budget=MAX_POINTS, *, tolerance=CURVE_TOLERANCE_MM):
+def _micro_edges(item):
+    if item["type"] == "line":
+        a, b = item["start"], item["end"]
+        if _micro_segment(a, b):
+            yield tuple(a), tuple(b)
+    elif item["type"] == "polyline":
+        points = item["points"]
+        bulges = item.get("bulges")
+        for i in range(len(points) - int(not item["closed"])):
+            a, b = points[i], points[(i + 1) % len(points)]
+            if not (bulges and bulges[i]) and _micro_segment(a, b):
+                yield tuple(a), tuple(b)
+
+
+def _path(entity, budget=MAX_POINTS, *, tolerance=CURVE_TOLERANCE_MM, round_points=True):
     points = []
     try:
         for index, raw in enumerate(_path_points(entity, tolerance), start=1):
             if index > budget:
                 raise _CurveDetailLimit("После построения кривых в чертеже слишком много точек.")
-            point = _cut_point(raw)
+            point = _cut_point(raw) if round_points else raw
             if not points or math.dist(points[-1], point) > POINT_EPSILON_MM:
                 points.append(_point(point))
     except (ezdxf.DXFError, ArithmeticError, IndexError) as error:
@@ -1688,8 +1706,33 @@ def _intersections(target, cutter):
             raise CadDesignError("Контур и граница обрезки совпадают на участке.")
 
 
+def _trim_stops(positions, length, closed, point_at, vertices):
+    """Keep full precision, merging only cuts that would leave an uncuttable span."""
+    def coincident(left, right):
+        gap = right - left
+        return gap <= POINT_EPSILON_MM or (
+            gap <= 3 * POINT_EPSILON_MM and _micro_segment(point_at(left), point_at(right)))
+
+    stops = []
+    seam = False
+    for cut in sorted(positions):
+        # A near miss at a corner must keep the authored vertex, not a second point beside it.
+        index = bisect_left(vertices, cut)
+        if index < len(vertices) and coincident(cut, vertices[index]):
+            cut = vertices[index]
+        elif index and coincident(vertices[index - 1], cut):
+            cut = vertices[index - 1]
+        if coincident(0, cut) or coincident(cut, length):
+            seam = True
+        elif not stops or not coincident(stops[-1], cut):
+            stops.append(cut)
+    if closed and seam:
+        stops.insert(0, 0.0)
+    return stops
+
+
 def _trim_shapes(entity, cutters, click):
-    path = _path(entity)
+    path = _path(entity, round_points=False)
     target = _line_geometry(path)
     if not target.is_simple:
         raise CadDesignError("Для обрезки нужен контур без самопересечений.")
@@ -1698,16 +1741,14 @@ def _trim_shapes(entity, cutters, click):
     budget = MAX_POINTS - len(path["points"])
     positions = set()
     for cutter in cutters:
-        cutter_path = _path(cutter, budget)
+        cutter_path = _path(cutter, budget, round_points=False)
         budget -= len(cutter_path["points"])
-        positions.update(round(position, 8) for position in _intersections(target, _line_geometry(cutter_path)))
+        positions.update(_intersections(target, _line_geometry(cutter_path)))
         if len(positions) > MAX_POINTS:
             raise CadDesignError("Слишком много пересечений для обрезки.")
-    intersections = sorted(positions)
-    cuts = [position for position in intersections if POINT_EPSILON_MM < position < length - POINT_EPSILON_MM]
+    vertices = list(accumulate((math.dist(a, b) for a, b in pairwise(path["points"])), initial=0.0))
+    cuts = _trim_stops(positions, length, path["closed"], lambda at: target.interpolate(at).coords[0], vertices)
     if path["closed"]:
-        if len(cuts) < len(intersections):
-            cuts = [0.0, *cuts]
         if len(cuts) < 2:
             raise CadDesignError("Для обрезки замкнутого контура нужны два пересечения.")
         if at < cuts[0] or at > cuts[-1]:
@@ -1820,7 +1861,7 @@ def _quick_trim_edges(entity, budget):
         yield _QuickTrimEdge.circular(entity["center"], entity["radius"], math.radians(entity.get("startAngle", 0)),
                                       math.radians(entity.get("sweep", 360)))
         return
-    path = entity["points"] if kind == "polyline" else _path(entity, budget)["points"]
+    path = entity["points"] if kind == "polyline" else _path(entity, budget, round_points=False)["points"]
     bulges = entity.get("bulges", [])
     for index, (start, end) in enumerate(pairwise([*path, path[0]] if _closed(entity) else path)):
         if math.dist(start, end) <= POINT_EPSILON_MM:
@@ -1910,20 +1951,15 @@ class _QuickTrimContour:
             self.offsets.append(self.length)
             self.length += edge.length
 
+    def point_at(self, position):
+        index = bisect_right(self.offsets, position) - 1
+        return self.edges[index].at(position - self.offsets[index])
+
     def partitions(self, positions):
         if self.native_edges:
             positions = [*positions, *self.offsets]
-        stops = []
-        for cut in sorted(positions):
-            if min(cut, self.length - cut) <= POINT_EPSILON_MM:
-                if not self.closed:
-                    continue
-                cut = 0.0 if cut < self.length / 2 else self.length
-            if not stops or cut - stops[-1] > POINT_EPSILON_MM:
-                stops.append(cut)
+        stops = _trim_stops(positions, self.length, self.closed, self.point_at, self.offsets)
         if self.closed:
-            if len(stops) > 1 and self.length - stops[-1] + stops[0] <= POINT_EPSILON_MM:
-                stops.pop()
             if len(stops) < 2:
                 return []
             return [*pairwise(stops), (stops[-1], self.length + stops[0])]
@@ -2314,7 +2350,7 @@ def _intersection_cuts(targets, cutters):
         stops = []
         for position in positions:
             point = edge.at(position)
-            if min(math.dist(previous, point), math.dist(point, edge.end)) > POINT_EPSILON_MM:
+            if not _micro_segment(previous, point) and not _micro_segment(point, edge.end):
                 stops.append((position, point))
                 previous = point
         if stops:
@@ -2915,7 +2951,8 @@ def _outline_notch_owners(attached, edges, identifiers, *, allow_missing=False):
 def _split_outline(entities, source):
     if source["type"] != "polyline" or not (source["closed"] or source.get("joined")):
         raise CadDesignError("Разъединение доступно для объединённой или замкнутой полилинии с отдельными рёбрами.")
-    edges = _checked_repair_edges(source)
+    edges = [edge for edge in _checked_repair_edges(source)
+             if edge.center is not None or not _micro_segment(edge.start, edge.end)]
     shapes = []
     for edge in edges:
         if edge.center is None:
@@ -4698,7 +4735,17 @@ def _edit_geometry(entities, operation, options, *, notch_inside_only):
                 raise CadDesignError("Неизвестная операция с чертежом.")
     except (GEOSException, ArithmeticError) as error:
         raise CadDesignError("Не удалось выполнить операцию с этой геометрией.") from error
-    response = {"entities": validate_design(result), "warnings": warnings,
+    # Never silently remove a contour, attachment or intended short feature when an
+    # edit (for example scaling) would collapse it. Legacy geometry may stay unchanged.
+    result = validate_design(result)
+    for item in result:
+        original = by_id.get(item["id"])
+        if original == item:
+            continue
+        collapsed = set(_micro_edges(item))
+        if collapsed and (not original or collapsed.difference(_micro_edges(original))):
+            raise CadDesignError("Правка создаёт отрезок меньше точности резки. Измените размер или положение точки.")
+    response = {"entities": result, "warnings": warnings,
                 "selectedIds": [shape["id"] for shape in shapes]}
     if operation == "offset" and "ids" in options:
         response["originalIds"] = offset_ids

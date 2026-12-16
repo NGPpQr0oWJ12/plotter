@@ -28,6 +28,13 @@ def square_edges(prefix, x=0):
 
 
 class DesignerCadTests(unittest.TestCase):
+    def test_scale_does_not_commit_a_collapsed_line_or_polyline_edge(self):
+        short = line("line", [0, 0], [0.001, 0.00001344])
+        poly = {**square(), "points": [[0, 0], short["end"], [20, 20], [0, 20]]}
+        for item in (short, poly):
+            with self.subTest(kind=item["type"]), self.assertRaisesRegex(CadDesignError, "точности резки"):
+                edit_design([item], "scale", {"ids": [item["id"]], "origin": [0, 0], "sx": 0.001, "sy": 0.001})
+
     def test_micro_segments_do_not_affect_edit_selection_or_disappear_from_document(self):
         micro = line("micro", [20, 0], [20.000001, 0.0000000134])
         guide = {**line("guide", [0, 0], [0, 0.0000005]), "reference": True}

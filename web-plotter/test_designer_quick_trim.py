@@ -14,6 +14,63 @@ def quick_trim(entities, stroke, tolerance=0.25):
 
 
 class QuickTrimTests(unittest.TestCase):
+    def test_exact_endpoint_does_not_leave_rounding_remnant(self):
+        target = line("target", [0, 0], [50, 0.672])
+        cutter = line("cutter", [30, -3.5968002], [130, 17.7472008])
+        for preserve in (False, True):
+            with self.subTest(preserve=preserve):
+                result = edit_design([target, cutter], "trim-quick", {
+                    "stroke": [[10, 0.1344]], "tolerance": 0.1, "preserveIntersections": preserve})
+                pieces = result["entities"]
+                self.assertEqual(len(pieces), 2 if preserve else 1)
+                self.assertEqual(pieces[0]["start"], cutter["start"])
+                self.assertEqual(pieces[-1]["end"], cutter["end"])
+                if preserve:
+                    self.assertEqual(pieces[0]["end"], pieces[1]["start"])
+                    self.assertLess(math.dist(pieces[0]["end"], target["end"]), 1e-12)
+        with self.assertRaisesRegex(CadDesignError, "внутреннюю часть"):
+            edit_design([target, cutter], "trim", {"id": "target", "cutterIds": ["cutter"], "point": [10, 0.1344]})
+
+    def test_nearby_intersections_merge_only_if_the_span_collapses_at_cut_precision(self):
+        target = line("target", [0, 0], [100, 1.344])
+        first = line("a", [50, -5], [50, 5])
+        for gap, count in ((0.000001, 2), (0.000002, 3)):
+            second = line("b", [50 + gap, -5], [50 + gap, 5])
+            for operation, options in (
+                ("split-intersections", {"id": "target", "point": [10, 0.1344]}),
+                ("split-intersections", {"removeIds": ["a", "b"]}),
+                ("trim-quick", {"stroke": [[49, -1], [51, -1]], "tolerance": 0.1, "preserveIntersections": True}),
+            ):
+                with self.subTest(operation=operation, gap=gap, options=options):
+                    result = edit_design([target, first, second], operation, options)
+                    pieces = [x for x in result["entities"] if x["start"][0] != x["end"][0]]
+                    self.assertEqual(len(pieces), count)
+                    self.assertEqual(pieces[0]["start"], target["start"])
+                    self.assertEqual(pieces[-1]["end"], target["end"])
+                    for a, b in zip(pieces, pieces[1:]):
+                        self.assertEqual(a["end"], b["start"])
+
+    def test_close_cuts_inside_polyline_do_not_insert_a_micro_edge(self):
+        poly = {"id": "target", "type": "polyline", "points": [[0, 0], [100, 1.344], [100, 20]], "closed": False}
+        cutters = [line(str(x), [x, -5], [x, 5]) for x in (50, 50.000001)]
+        result = edit_design([poly, *cutters], "split-intersections",
+                             {"id": "target", "edgeIndex": 0, "point": [10, 0.1344]})
+        self.assertEqual(len(result["entities"][0]["points"]), 4)
+
+    def test_both_trim_tools_snap_near_cut_to_existing_polyline_vertex(self):
+        points = [[0, 0], [50, 0.672], [100, 1.344]]
+        cutter = line("cutter", [49.999999, -5], [49.999999, 5])
+        for joined in (False, True):
+            target = {"id": "target", "type": "polyline", "points": points, "closed": False, "joined": joined}
+            for operation, options in (
+                ("trim", {"id": "target", "cutterIds": ["cutter"], "point": [10, 0.1344]}),
+                ("trim-quick", {"stroke": [[10, 0.1344]], "tolerance": 0.1}),
+            ):
+                with self.subTest(operation=operation, joined=joined):
+                    result = edit_design([target, cutter], operation, options)
+                    kept, = [x for x in result["entities"] if x["id"] != "cutter"]
+                    self.assertEqual([kept["start"], kept["end"]], points[1:])
+
     def test_quick_trim_ignores_collapsed_lines_but_keeps_them_in_the_group(self):
         micro = line("micro", [0, 0], [0.000001, 0.0000000134], groupPath=["detail"])
         target = line("target", [0, 0], [20, 0], groupPath=["detail"])
