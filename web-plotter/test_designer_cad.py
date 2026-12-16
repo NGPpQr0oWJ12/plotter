@@ -28,6 +28,34 @@ def square_edges(prefix, x=0):
 
 
 class DesignerCadTests(unittest.TestCase):
+    def test_micro_segments_do_not_affect_edit_selection_or_disappear_from_document(self):
+        micro = line("micro", [20, 0], [20.000001, 0.0000000134])
+        guide = {**line("guide", [0, 0], [0, 0.0000005]), "reference": True}
+        tiny = {"id": "tiny", "type": "polyline", "points": [[0, 0], [0.000001, 0.0000000134]],
+                "layer": "0", "closed": False}
+        short = line("short", [0, 0], [0.001, 0])
+        entities = [micro, square(), guide, short, tiny]
+        options = {"ids": [item["id"] for item in entities], "origin": [0, 0], "sx": 0.5, "sy": 0.5}
+        reply = edit_design(entities, "scale", options)
+        self.assertEqual([x["id"] for x in reply["entities"]], options["ids"])
+        self.assertEqual([reply["entities"][i] for i in (0, 2, 4)], [micro, guide, tiny])
+        self.assertEqual(reply["entities"][3]["end"], [0.0005, 0])
+        self.assertEqual(set(reply["selectedIds"]), {"outline", "short"})
+        self.assertEqual(prepare_design(entities), prepare_design([square(), short]))
+        for ids in (["micro"], ["micro", "short"]):
+            removed = edit_design(entities, "split-intersections", {"removeIds": ids})
+            self.assertEqual(removed["entities"], [item for item in entities if item["id"] not in ids])
+
+    def test_micro_segments_are_neither_cutters_nor_offset_sources(self):
+        micro = line("micro", [0, 0], [0.000001, 0.0000000134])
+        a = line("a", [0, 0], [20, 0])
+        b = line("b", [10, -5], [10, 5])
+        trimmed = edit_design([a, micro, b], "trim", {"id": "a", "cutterIds": ["micro", "b"], "point": [2, 0]})
+        self.assertIn(micro, trimmed["entities"])
+        offset = edit_design([micro, square()], "offset", {"ids": ["micro", "outline"], "distance": 1})
+        self.assertEqual(offset["originalIds"], ["outline"])
+        self.assertIn(micro, offset["entities"])
+
     def test_cut_skips_only_lines_collapsing_at_cut_precision(self):
         micro = line("micro", [0, 0], [0.000001, 0.0000000134])
         notch = {**line("mark", [0, 10], [3, 10]), "notch": True, "parentId": "outline"}
