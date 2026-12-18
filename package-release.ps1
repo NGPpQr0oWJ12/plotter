@@ -33,6 +33,7 @@ $files = @(
     'web-plotter/companion-profile.ps1',
     'web-plotter/apply-companion-update.ps1',
     'deploy/README.md',
+    'deploy/build-dwg.sh',
     'deploy/check-state.py',
     'deploy/deploy.conf.example',
     'deploy/plotter.nginx.conf.example',

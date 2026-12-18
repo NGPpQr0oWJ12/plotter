@@ -1,15 +1,17 @@
 from collections import Counter
 from itertools import pairwise
 import math
+import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
 
 import ezdxf
 from ezdxf import units
 from shapely import LineString, Polygon
 
-from cad import CURVE_TOLERANCE_MM, CadImportError, import_drawing, repair_closed_contours
+from cad import CURVE_TOLERANCE_MM, CadImportError, dwg_available, import_drawing, repair_closed_contours
 
 
 class CadImportTests(unittest.TestCase):
@@ -84,6 +86,18 @@ class CadImportTests(unittest.TestCase):
         for data, name in [(b"not a drawing", "bad.dxf"), (b"not a drawing", "bad.dwg"), (b"", "empty.dxf")]:
             with self.subTest(name=name), self.assertRaises(CadImportError):
                 import_drawing(data, name)
+
+    @unittest.skipIf(os.name == "nt", "POSIX executable permissions")
+    def test_dwg_converter_must_be_executable(self):
+        with TemporaryDirectory() as directory:
+            tool = Path(directory) / "dwg2dxf"
+            tool.touch(mode=0o600)
+            with patch.dict(os.environ, PLOTTER_DWG2DXF=str(tool)):
+                self.assertFalse(dwg_available())
+                with self.assertRaisesRegex(CadImportError, "LibreDWG"):
+                    import_drawing(b"AC1015", "test.DWG")
+                tool.chmod(0o700)
+                self.assertTrue(dwg_available())
 
     def test_import_recovers_fragmented_outline_with_embedded_notch(self):
         doc = ezdxf.new(units=units.MM)
