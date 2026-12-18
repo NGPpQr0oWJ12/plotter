@@ -237,13 +237,13 @@ def _dwg_converter() -> Path | None:
     configured = os.environ.get("PLOTTER_DWG2DXF")
     if configured:
         executable = Path(configured)
-        if executable.is_absolute() and executable.is_file():
+        if executable.is_absolute() and executable.is_file() and os.access(executable, os.X_OK):
             return executable
         return None
 
     name = "dwg2dxf.exe" if os.name == "nt" else "dwg2dxf"
     bundled = Path(__file__).resolve().parent / ".tools" / "libredwg" / name
-    if bundled.is_file():
+    if bundled.is_file() and os.access(bundled, os.X_OK):
         return bundled
     located = shutil.which(name)
     return Path(located).resolve() if located else None
@@ -256,7 +256,7 @@ def dwg_available() -> bool:
 def _convert_dwg(source: Path) -> Path:
     executable = _dwg_converter()
     if executable is None:
-        raise CadImportError("Для DWG требуется локальный конвертер LibreDWG (dwg2dxf).")
+        raise CadImportError("Импорт DWG недоступен. Проверьте установку LibreDWG (dwg2dxf) на сервере Plotter или загрузите DXF.")
 
     converted = source.with_suffix(".dxf")
     try:

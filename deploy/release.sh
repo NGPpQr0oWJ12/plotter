@@ -118,9 +118,37 @@ check_state() {
     "$release/.venv/bin/python" -B "$script_dir/check-state.py" "$release/web-plotter" "$copy"
 }
 
+stage_dwg() (
+    local builder=$1 cache=$2 target=$3 build
+    if [[ ! -x $cache/dwg2dxf || ! -s $cache/example.dwg ]]; then
+        build=$(mktemp -d /var/tmp/plotter-dwg.XXXXXXXX)
+        trap 'rm -rf -- "$build"' EXIT
+        chown nobody "$build"
+        runuser -u nobody -- bash -s -- "$build" < "$builder"
+        install -d -m 0700 "$cache"
+        install -m 0755 "$build/dwg2dxf" "$cache/dwg2dxf"
+        install -m 0644 "$build/example.dwg" "$cache/example.dwg"
+    fi
+    install -D -m 0755 "$cache/dwg2dxf" "$target/.tools/libredwg/dwg2dxf"
+)
+
+check_dwg() {
+    local address=$1 sample=$2 route
+    for route in cad/import import; do
+        curl -fsS --noproxy '*' --max-time 60 -H "Origin: $origin" \
+            -H 'Content-Type: application/octet-stream' --data-binary "@$sample" \
+            "$address/api/$route?filename=example.DWG" |
+            python3 -c 'import json,sys
+d = json.load(sys.stdin)
+ok = d["entities"] if sys.argv[1] == "cad/import" else any(path["closed"] for path in d["paths"])
+if not ok:
+    sys.exit("Empty DWG import: " + sys.argv[1])' "$route"
+    done
+}
+
 stage() (
     local version=$1 source=$2 installer=${3:-} update=${4:-} final=$root/releases/$1
-    local app_version preview= preview_started=0 ready=0
+    local app_version preview= preview_started=0 ready=0 dwg_cache
     valid_version "$version" || fail "Invalid version label."
     [[ -f $source/web-plotter/server.py && -f $source/web-plotter/requirements.txt ]] || fail "Source tree lacks web-plotter files."
     app_version=$(tr -d '\r\n' < "$source/VERSION")
@@ -186,6 +214,8 @@ PY
         fi
     done
     install -D -m 0644 "$source/research/machine-profile.example.json" "$final/research/machine-profile.example.json"
+    dwg_cache="$root/tools/libredwg-$(sha256sum < "$source/deploy/build-dwg.sh" | cut -d' ' -f1)"
+    stage_dwg "$source/deploy/build-dwg.sh" "$dwg_cache" "$final/web-plotter"
     python3 -m venv "$final/.venv"
     "$final/.venv/bin/python" -m pip install -r "$final/web-plotter/requirements.txt"
     # A service account must be able to traverse the immutable release and its venv.
@@ -202,6 +232,7 @@ PY
         "$final/.venv/bin/python" -B server.py --central --port "$PREVIEW_PORT" --profile "$profile" \
         --workspace "$preview/workspace.json" --public-origin "$origin"
     wait_http "http://127.0.0.1:$PREVIEW_PORT" || fail "Candidate failed isolated health checks."
+    check_dwg "http://127.0.0.1:$PREVIEW_PORT" "$dwg_cache/example.dwg"
     if [[ -n $installer ]]; then
         curl -fsS --noproxy '*' --max-time 5 "http://127.0.0.1:$PREVIEW_PORT/api/release-notes" |
             python3 -c 'import json,sys; notes=json.load(sys.stdin); assert notes["version"] == sys.argv[1] and notes["companionDownload"] is True' "$app_version"

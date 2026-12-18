@@ -51,21 +51,14 @@ jobs:
       - name: Build and verify the DWG converter
         shell: bash
         run: |
-          curl --fail --location --retry 3 --max-time 120 \
-            https://github.com/LibreDWG/libredwg/releases/download/0.14/libredwg-0.14.tar.xz \
-            --output "$RUNNER_TEMP/libredwg-0.14.tar.xz"
-          echo "62ebb73b984f865960f20ed26619ea5f8789d5e3fd088fa40a2598384da81275  $RUNNER_TEMP/libredwg-0.14.tar.xz" | sha256sum -c -
-          tar -xf "$RUNNER_TEMP/libredwg-0.14.tar.xz" -C "$RUNNER_TEMP"
-          cd "$RUNNER_TEMP/libredwg-0.14"
-          ./configure --enable-release --disable-bindings --disable-docs --disable-shared --disable-write
-          make -j "$(nproc)" -C src
-          make -j "$(nproc)" -C programs dwg2dxf
+          mkdir "$RUNNER_TEMP/dwg"
+          bash deploy/build-dwg.sh "$RUNNER_TEMP/dwg"
+          install -D -m 0755 "$RUNNER_TEMP/dwg/dwg2dxf" web-plotter/.tools/libredwg/dwg2dxf
       - name: Verify both Plotter import paths
         working-directory: web-plotter
         shell: bash
         run: |
-          export PATH="$RUNNER_TEMP/libredwg-0.14/programs:$PATH"
-          python -B - "$RUNNER_TEMP/libredwg-0.14/test/test-data/example_2000.dwg" <<'PY'
+          python -B - "$RUNNER_TEMP/dwg/example.dwg" <<'PY'
           from pathlib import Path
           import sys
           from cad import import_drawing
