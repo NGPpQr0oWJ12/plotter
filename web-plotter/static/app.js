@@ -7085,11 +7085,20 @@ void Promise.all([import("/workplaces.js"), import("/labels.js")]).then(([{ moun
   workplaces = mountWorkplaces({ navigateLayout, addRegisteredParts, finishRegisteredCut, releaseRegisteredCut, onExit: disarmControl,
     flushLayout: persistWorkspace,
     layoutWidths: () => ({ defaultWidthMm: defaultFabricWidthMm(), maxWidthMm: machine.height }),
-    request: (url, options) => fetch(url, { cache: "no-store", ...options }).then(async response => {
-      const data = await response.json();
-      if (!response.ok) throw new Error(data.error || `Сервер вернул ошибку ${response.status}.`);
-      return data;
-    }),
+    request: async (url, options) => {
+      if (url === "/api/cad/clipboard" && !["localhost", "127.0.0.1", "[::1]"].includes(location.hostname)) {
+        let response;
+        try { response = await companionFetch(url, options); }
+        catch (error) {
+          if (error instanceof TypeError) throw new Error("Для вставки из AutoCAD запустите помощник Plotter на этом компьютере.");
+          throw error;
+        }
+        if (response.status === 404) throw new Error("Для вставки из AutoCAD обновите помощник Plotter.");
+        return (await checkedResponse(response)).json();
+      }
+      const response = await fetch(url, { cache: "no-store", ...options });
+      return (await checkedResponse(response)).json();
+    },
     openFile: () => $("file-input").click(),
     getActiveCut: async () => {
       await readConfiguration();

@@ -308,9 +308,9 @@ def tree_order(records):
 
 
 def registry_folder_color(value):
-    if not isinstance(value, str) or value not in REGISTRY_FOLDER_COLORS:
-        raise ValueError("Выберите допустимый цвет папки.")
-    return value
+    if isinstance(value, str) and (value in REGISTRY_FOLDER_COLORS or re.fullmatch(r"#[0-9a-fA-F]{6}", value)):
+        return value
+    raise ValueError("Выберите допустимый цвет папки.")
 
 
 def registry_source_entity_ids(values):

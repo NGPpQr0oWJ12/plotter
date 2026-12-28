@@ -39,6 +39,7 @@ from ezdxf.lldxf.validator import is_valid_layer_name
 
 from app_update import MAX_ARCHIVE, AppUpdates, UpdateError, read_release_notes, read_version
 from auto_run import AutoRunReadback
+from autocad_clipboard import read_autocad_clipboard
 from cad import MAX_FILE_BYTES, dwg_available, import_drawing, repair_closed_contours
 from controller import (ACTIVE_CONTROLLER_EVENTS, CONTROLLER_PORT, EXTERNAL_CUT_EVENTS, HOLD_LEASE_SECONDS, TICKS_PER_MM,
                         Controller)
@@ -113,6 +114,7 @@ MIME = {
     "/workplaces.css": ("workplaces.css", "text/css; charset=utf-8"),
     "/cad-developers.js": ("cad-developers.js", "text/javascript; charset=utf-8"),
     "/designer-cad.js": ("designer-cad.js", "text/javascript; charset=utf-8"),
+    "/designer-transfer.js": ("designer-transfer.js", "text/javascript; charset=utf-8"),
     "/designer-shortcuts.js": ("designer-shortcuts.js", "text/javascript; charset=utf-8"),
     "/designer-cad.css": ("designer-cad.css", "text/css; charset=utf-8"),
     "/OpenGostTypeB-Regular.ttf": ("OpenGostTypeB-Regular.ttf", "font/ttf"),
@@ -1884,7 +1886,7 @@ class Handler(BaseHTTPRequestHandler):
             self.plotter = self.server
             self.demo_cut_scope = None
             if (self.server.companion_mode and not self.server.local_companion_ui
-                    and path not in HARDWARE_ROUTES | {"/api/new-cut"}
+                    and path not in HARDWARE_ROUTES | {"/api/new-cut", "/api/cad/clipboard"}
                     and not (path.startswith("/demo/api/") and path.removeprefix("/demo") in DIRECT_LABEL_ROUTES)):
                 raise RequestError("Этот запрос обслуживает сервер раскладки.", HTTPStatus.NOT_FOUND)
             if path.startswith("/demo/api/"):
@@ -2084,6 +2086,16 @@ class Handler(BaseHTTPRequestHandler):
             self.json_response(result)
         elif path == "/api/cad-developers":
             self.manage_cad_developers(path)
+        elif path == "/api/cad/clipboard":
+            if (self.server.central_mode or self.plotter is not self.server or not self.headers.get("Origin")
+                    or query or self.json_body(128)):
+                raise RequestError("Для вставки из AutoCAD откройте локальный помощник Plotter.", HTTPStatus.FORBIDDEN)
+            data = read_autocad_clipboard()
+            if data is None:
+                raise RequestError("В буфере нет объектов AutoCAD. Выделите их и нажмите Ctrl+C.")
+            drawing = (self.server.workspace.production_request("/api/cad/import?filename=clipboard.dwg", raw=data)
+                       if self.server.companion_mode else import_design(data, "clipboard.dwg"))
+            self.json_response(drawing)
         elif path in ("/api/import", "/api/cad/import"):
             name = parse_qs(query, max_num_fields=4).get("filename", [""])[0]
             if not name or len(name) > 255 or re.search(r"[/\\\x00-\x1f]", name):

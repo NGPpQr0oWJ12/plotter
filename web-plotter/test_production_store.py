@@ -556,6 +556,20 @@ class ProductionTests(unittest.TestCase):
             target.save_registry({**moved, "color": "invalid"})
         self.assertEqual(target.registry(moved["id"]), moved)
 
+    def test_custom_folder_color_survives_reopening_and_restore(self):
+        saved = self.store.save_registry({**self.folder, "color": "#0aB3eF"})
+        reopened = ProductionStore(self.store.path)
+        self.assertEqual(reopened.registry(saved["id"])["color"], "#0aB3eF")
+        target = ProductionStore(self.store.path.with_name("restored.sqlite3"))
+        target.restore_registry(reopened.export_registry())
+        self.assertEqual(target.registry(saved["id"]), saved)
+        copied = target.copy_registry_selection({"entries": [saved], "parent": None})["entries"][0]
+        self.assertEqual(copied["color"], saved["color"])
+        for color in ("#abc", "#abcdeG", "#11223344", "#112233;display:none", None, []):
+            with self.subTest(color=color), self.assertRaisesRegex(ValueError, "цвет папки"):
+                target.save_registry({**saved, "color": color})
+        self.assertEqual(target.registry(saved["id"]), saved)
+
     def test_legacy_registry_dates_remain_unknown_until_observed(self):
         legacy = self.store.export_registry()
         identifier = self.model["id"]
