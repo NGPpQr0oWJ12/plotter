@@ -26,6 +26,17 @@
 }
 .cad-document { flex: 1 1 auto; min-width: 0; }
 .cad-actions { flex-wrap: wrap; }
+.cad-import { display: flex; align-items: stretch; }
+.cad-import:has(> button[hidden]) { display: none; }
+.cad-editor .cad-import:has(select:not([hidden])) .button { border-radius: 4px 0 0 4px; }
+.cad-editor .cad-import select {
+  width: auto;
+  padding-inline: 7px 3px;
+  border-left: 0;
+  border-radius: 0 4px 4px 0;
+  font-size: 13px;
+  cursor: pointer;
+}
 .cad-editor .cad-name { flex: 1; min-width: 0; max-width: 380px; }
 .cad-editor .cad-name input { font-size: 18px; font-weight: 650; }
 .cad-editor label { color: #333; font-size: 13px; }
@@ -55,6 +66,9 @@
 .cad-editor .button.primary:hover:not(:disabled) { background: #383838; }
 .cad-editor .button.primary:disabled { color: #595959; background: #e7e7e7; border-color: #ccc; }
 .cad-editor:has(> .cad-work:not([hidden])) { container: cad-editor / inline-size; }
+@container cad-editor (min-width: 1350px) {
+  .cad-header .cad-document { flex-basis: 480px; }
+}
 .cad-editor:has(> .cad-work:not([hidden])) > .cad-header {
   gap: 8px 16px;
   border-color: var(--plotter-line);
@@ -463,6 +477,7 @@
 .cad-view canvas[data-tool="erase"] { cursor: none; }
 .cad-view canvas[data-tool="notch-edit"] { cursor: cell; }
 .cad-view canvas:focus-visible { outline-offset: -3px; }
+.cad-view canvas.is-drop-target { outline: 2px solid #156669; outline-offset: -3px; background: #1566690a; }
 .cad-view canvas:is([data-gesture="pan"], [data-gesture="annotation"]) { cursor: grabbing; }
 .cad-view canvas.is-pairing:not([data-gesture="pan"]) { cursor: crosshair; }
 

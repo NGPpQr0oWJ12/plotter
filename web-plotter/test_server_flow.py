@@ -324,6 +324,25 @@ class ServerFlowTests(unittest.TestCase):
             self.assertIn(b"/Subtype /Image", pdf)
         self.assertNotIn(b"/Subtype /Image", download(whole + "&style=1"))
 
+    def test_cad_clipboard_only_imports_native_selection_for_local_origin(self):
+        endpoint = "/api/cad/clipboard"
+        headers = {"Origin": f"http://127.0.0.1:{self.server.server_port}"}
+        with patch("server.read_autocad_clipboard", return_value=None) as read, patch("server.import_design") as convert:
+            self.request(endpoint, {}, HTTPStatus.FORBIDDEN)
+            self.request(endpoint, {}, HTTPStatus.FORBIDDEN, headers={"Origin": "https://example.invalid"})
+            self.request(endpoint, {"filename": "drawing.dwg"}, HTTPStatus.FORBIDDEN, headers=headers)
+            self.request("/demo" + endpoint, {}, HTTPStatus.FORBIDDEN, headers=headers)
+            with patch.object(self.server, "central_mode", True):
+                self.request(endpoint, {}, HTTPStatus.FORBIDDEN, headers=headers)
+            read.assert_not_called()
+            result = self.request(endpoint, {}, HTTPStatus.BAD_REQUEST, headers=headers)
+            self.assertIn("AutoCAD", result["error"])
+            convert.assert_not_called()
+            read.return_value = b"AC1032-test"
+            convert.return_value = {"entities": [{"type": "line"}]}
+            self.assertEqual(self.request(endpoint, {}, headers=headers), convert.return_value)
+            convert.assert_called_once_with(read.return_value, "clipboard.dwg")
+
     def test_drawing_parts_api_lists_saved_parts_before_and_after_source_drawing_save(self):
         draft_key = "c" * 32
         entities = [{"id": "outline", "layer": "0", "type": "polyline", "closed": True,
@@ -664,6 +683,11 @@ class ServerFlowTests(unittest.TestCase):
                 headers = {"Content-Type": "application/json"}
                 request("POST", "/api/workspace", HTTPStatus.FORBIDDEN, headers, payload)
                 headers["Origin"] = "http://" + host
+                with patch("server.read_autocad_clipboard", return_value=b"AC1032-test") as read, \
+                        patch.object(companion.workspace, "production_request", return_value={"entities": []}) as convert:
+                    data = request("POST", "/api/cad/clipboard", HTTPStatus.OK, headers, "{}")
+                    self.assertEqual(json.loads(data), convert.return_value)
+                    convert.assert_called_once_with("/api/cad/import?filename=clipboard.dwg", raw=read.return_value)
                 directory_path = "/api/cad-developers"
                 auth = {"Authorization": "Bearer fixture-token"}
                 directory = {"names": ["Анна"], "defaultName": "Анна"}

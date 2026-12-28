@@ -1,4 +1,5 @@
 import { mountCadEditor, PART_COMMENT_LIMIT } from "/designer-cad.js";
+import { CAD_PARTS_TYPE, registryCadParts } from "/designer-transfer.js";
 import { createCadDeveloperDirectory, mountCadDeveloperPicker } from "/cad-developers.js";
 import { confirmAction } from "/confirm-action.js";
 import { createLabelDesigner } from "/labels.js";
@@ -335,6 +336,13 @@ const folderColors = {
   violet: ["Фиолетовый", "#d8c4f3", "#74549c"],
   gray: ["Серый", "#d7dce3", "#657081"],
 };
+const folderSwatches = [
+  ...Object.entries(folderColors).map(([color, [title]]) => [color, title]),
+  ["#ffa765", "Оранжевый"], ["#619cf1", "Синий"], ["#53c9bb", "Бирюзовый"],
+  ["#ff8078", "Коралловый"], ["#a48aea", "Сиреневый"], ["#a2afbf", "Серо-голубой"],
+  ["#bf8154", "Медный"], ["#325794", "Тёмно-синий"], ["#23865c", "Изумрудный"],
+  ["#c53c56", "Малиновый"], ["#7943ac", "Сливовый"], ["#495361", "Графитовый"],
+];
 const folderSortOptions = [
   ["name", "Название А–Я"], ["reverse-name", "Название Я–А"],
   ["newest", "Сначала новые"], ["oldest", "Сначала старые"],
@@ -347,8 +355,16 @@ const roleNames = { operator: "Оператор", designer: "Конструкт�
 
 const registryEntryType = entry => entry.model ? "Изделие" : labels[entry.kind];
 
-function applyFolderColor(node, color) {
+function folderPaint(color) {
+  if (typeof color === "string" && /^#[0-9a-f]{6}$/i.test(color)) {
+    return [color.toLowerCase(), `color-mix(in srgb, ${color} 52%, #111827)`];
+  }
   const [, fill, stroke] = Object.hasOwn(folderColors, color) ? folderColors[color] : folderColors.yellow;
+  return [fill, stroke];
+}
+
+function applyFolderColor(node, color) {
+  const [fill, stroke] = folderPaint(color);
   node.classList.add("registry-colored-folder");
   node.style.setProperty("--registry-folder-fill", fill);
   node.style.setProperty("--registry-folder-stroke", stroke);
@@ -837,7 +853,8 @@ export function mountWorkplaces({ request, navigateLayout, addRegisteredParts, f
         clearDrag();
         dragging = { entry, add, node };
         event.dataTransfer.setData(kitPartDragType, entry.id);
-        event.dataTransfer.effectAllowed = add ? "copy" : "move";
+        event.dataTransfer.setData(CAD_PARTS_TYPE, JSON.stringify([entry.id]));
+        event.dataTransfer.effectAllowed = add ? "copy" : "copyMove";
         node.classList.add("is-dragging");
       };
       node.ondragend = clearDrag;
@@ -1452,11 +1469,14 @@ export function mountWorkplaces({ request, navigateLayout, addRegisteredParts, f
       menu.replaceChildren(...actions.map(action => {
         if (!action) return el("hr");
         const [title, icon, callback, palette] = action;
-        const item = button(title, () => { closeMenu(true); callback(); }, { icon });
+        const item = button(palette && !palette.custom ? "" : title, () => { closeMenu(true); callback(); }, { icon });
         item.classList.add("registry-menu-item");
         item.setAttribute("role", palette ? "menuitemradio" : "menuitem");
         if (palette) {
           item.classList.add("registry-color-option");
+          item.classList.toggle("is-custom", Boolean(palette.custom));
+          item.title = title;
+          item.setAttribute("aria-label", title);
           applyFolderColor(item, palette.color);
           item.setAttribute("aria-checked", String(palette.selected));
         }
@@ -1466,12 +1486,31 @@ export function mountWorkplaces({ request, navigateLayout, addRegisteredParts, f
       const rect = stage.getBoundingClientRect();
       menu.style.left = clamp(x - rect.left, stage.clientWidth - menu.offsetWidth) + "px";
       menu.style.top = clamp(y - rect.top, stage.clientHeight - menu.offsetHeight) + "px";
-      menu.querySelector("button")?.focus({ preventScroll: true });
+      (menu.querySelector('[aria-checked="true"]') ?? menu.querySelector("button"))?.focus({ preventScroll: true });
     }
 
     function showMenuFor(actions, owner, event) {
       const bounds = owner.getBoundingClientRect();
       showMenu(actions, event?.clientX ?? bounds.left + 12, event?.clientY ?? bounds.top + 12, owner);
+    }
+
+    function showFolderPalette(entry, owner, event) {
+      const [fill] = folderPaint(entry.color);
+      const selected = folderSwatches.find(([color]) => folderPaint(color)[0] === fill)?.[0];
+      const save = color => {
+        if (folderPaint(color)[0] !== fill) void updateFolder(entry, { color });
+      };
+      const picker = el("input");
+      picker.type = "color";
+      picker.hidden = true;
+      picker.value = fill;
+      picker.addEventListener("change", () => save(picker.value));
+      const actions = folderSwatches.map(([color, title]) => [
+        title, null, () => save(color), { color, selected: selected === color },
+      ]);
+      actions.push(["Свой цвет…", null, () => picker.click(), { color: fill, selected: !selected, custom: true }]);
+      showMenuFor(actions, owner, event);
+      menu.append(picker);
     }
 
     function openBackgroundMenu(folder, owner, event) {
@@ -1572,13 +1611,16 @@ export function mountWorkplaces({ request, navigateLayout, addRegisteredParts, f
         model.cadEditor.refreshSavedParts?.();
         return;
       }
-      const windowEntry = sourceWindowId ? { ...registryCad, id: `desktop-cad-part-${entry.id}` } : registryCad;
-      const editor = registryWindows.get(windowEntry.id)?.cadEditor;
-      if (editor?.instance?.isBusy() || !await confirmLeaveCad([editor?.instance])) return;
+      let windowEntry = registryCad;
+      if (entry) windowEntry = { ...registryCad, id: `desktop-cad-${entry.kind}-${entry.id}` };
+      else if (registryWindows.has(registryCad.id)) {
+        let number = 2;
+        while (registryWindows.has(`desktop-cad-new-${number}`)) number++;
+        windowEntry = { ...registryCad, id: `desktop-cad-new-${number}`, name: `LaroccaCAD · ${number}` };
+      }
       const document = entry ? await get("/api/registry", { id: entry.id }) : null;
-      if (registryWindows.get(windowEntry.id)?.cadEditor === editor) editor?.instance?.destroy();
       openRegistryWindow(windowEntry, { cadEditor: { document },
-        ...(sourceWindowId ? { cadEntry: windowEntry, sourceWindowId } : {}) });
+        ...(windowEntry !== registryCad ? { cadEntry: windowEntry, sourceWindowId } : {}) });
     });
     const openKitLayoutFromMenu = execute(entry => openKitLayout(entry.id));
     const openSewing = execute(entry => sewingMap(entry));
@@ -1611,11 +1653,7 @@ export function mountWorkplaces({ request, navigateLayout, addRegisteredParts, f
         ["Парные детали…", "paired", () => beginPairing(entry)]);
       actions.push(["Переименовать…", "edit", () => renameEntry(entry, owner)]);
       if (entry.kind === "folder") {
-        const currentColor = entry.color ?? "yellow";
-        actions.push(["Цвет папки…", "folder", () => showMenuFor(
-          Object.entries(folderColors).map(([color, [title]]) => [title, null, () => {
-            if (currentColor !== color) void updateFolder(entry, { color });
-          }, { color, selected: currentColor === color }]), owner, event)]);
+        actions.push(["Цвет папки…", "folder", () => showFolderPalette(entry, owner, event)]);
         actions.push([entry.model ? "Снять признак изделия" : "Обозначить как изделие", entry.model ? "close" : "check",
           () => updateFolder(entry, { model: !entry.model })]);
       }
@@ -1834,7 +1872,9 @@ export function mountWorkplaces({ request, navigateLayout, addRegisteredParts, f
         control.classList.add("is-dragging");
         dragged = { ids, anchor: id };
         event.dataTransfer.setData(dragType, id);
-        event.dataTransfer.effectAllowed = "move";
+        const cadParts = ids.every(id => ["part", "kit"].includes(find(id)?.kind));
+        if (cadParts) event.dataTransfer.setData(CAD_PARTS_TYPE, JSON.stringify(ids));
+        event.dataTransfer.effectAllowed = cadParts ? "copyMove" : "move";
       });
       control.addEventListener("dragend", () => {
         control.classList.remove("is-dragging");
@@ -1950,7 +1990,9 @@ export function mountWorkplaces({ request, navigateLayout, addRegisteredParts, f
       control.addEventListener("dblclick", open);
       const openMenu = event => {
         replaceRegistrySelection([], shortcut.id);
-        showMenuFor([["Открыть", "open", open]], control, event);
+        const actions = [["Открыть", "open", open]];
+        if (shortcut === registryCad) actions.push(["Новый чертёж", "drawing", () => openCadWindow(null)]);
+        showMenuFor(actions, control, event);
       };
       control.addEventListener("contextmenu", event => {
         event.preventDefault();
@@ -2375,6 +2417,7 @@ export function mountWorkplaces({ request, navigateLayout, addRegisteredParts, f
         bringForward(folder.id);
         if (folder.kind === "folder") focusPairingFolder(folder.id);
       });
+      if (isCad) node.addEventListener("focus", () => node.querySelector(".cad-view canvas")?.focus({ preventScroll: true }));
       node.addEventListener("focusin", () => bringForward(folder.id));
       function bindWindowGesture(handle, edge = "") {
         let drag = null;
@@ -2496,10 +2539,13 @@ export function mountWorkplaces({ request, navigateLayout, addRegisteredParts, f
     menu.addEventListener("keydown", event => {
       const items = [...menu.querySelectorAll("button")];
       const index = items.indexOf(document.activeElement);
-      const step = { ArrowDown: 1, ArrowUp: -1 }[event.key];
+      const palette = items[index]?.classList.contains("registry-color-option");
+      const step = (palette ? { ArrowDown: 6, ArrowUp: -6, ArrowLeft: -1, ArrowRight: 1 }
+        : { ArrowDown: 1, ArrowUp: -1 })[event.key];
       if (step) {
         event.preventDefault();
-        items[(index + step + items.length) % items.length].focus();
+        const next = palette ? clamp(index + step, items.length - 1) : (index + step + items.length) % items.length;
+        items[next].focus();
       }
     });
     const observer = new ResizeObserver(() => {
@@ -2768,6 +2814,8 @@ export function mountWorkplaces({ request, navigateLayout, addRegisteredParts, f
     }
 
     const instance = mountCadEditor(host, { document: record, request, developerDirectory: cadDeveloperDirectory, sketchupDesign: sketchupDesign && isMainDrawing,
+      loadParts: (ids, signal) => registryCadParts(ids, find, id =>
+        request("/api/registry?" + new URLSearchParams({ id }), { signal })),
       ...(isMainDrawing ? { savedParts: [], onOpenSavedPart: openPartDrawing, onEditSavedPart,
         onPairSavedParts: async (id, add, remove) => { await changePartPairs(id, add, remove); onSaved(); } } : {}),
       onBack, onSavePart: savePart, onSaveDocument: saveDocument });

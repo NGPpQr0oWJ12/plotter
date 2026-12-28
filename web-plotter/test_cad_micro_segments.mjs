@@ -6,7 +6,7 @@ import { runInNewContext } from "node:vm";
 const cad = readFileSync(new URL("./static/designer-cad.js", import.meta.url), "utf8");
 const { microSegmentIds, createsMicroSegment, canvasShows } = runInNewContext(
   cad.slice(cad.indexOf("const EPSILON"), cad.indexOf("const mix =")).replaceAll("export ", "")
-  + cad.slice(cad.indexOf("function canvasShows("), cad.indexOf("function showMeasurements("))
+  + cad.slice(cad.indexOf("function canvasLayer("), cad.indexOf("function showMeasurements("))
   + `
     const canvasLayers = new Set(["cut", "notches", "guides"]);
     let ignoredSegments;

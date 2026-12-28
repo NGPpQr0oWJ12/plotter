@@ -1,6 +1,7 @@
 import { mountCadShortcuts } from "/designer-shortcuts.js";
 import { mountCadDeveloperPicker } from "/cad-developers.js";
 import { confirmAction } from "/confirm-action.js";
+import { CAD_CLIPBOARD_PREFIX, CAD_PARTS_TYPE, copyCadSelection, readCadSelection, insertionOffsets } from "/designer-transfer.js";
 
 const EPSILON = 1e-8;
 const CAD_POINT_EPSILON = 0.001;
@@ -19,7 +20,6 @@ const MAX_GROUP_DEPTH = 32;
 const MAX_CAD_ENTITIES = 50_000;
 const MAX_CAD_POINTS = 250_000;
 const MAX_ARRAY_COPIES = 1000;
-let cadClipboard = null;
 const CAD_SELECTED_COLOR = "#1688de";
 const CAD_SAVED_PART_COLOR = "#22613f";
 const CAD_PAIR_COLORS = ["#155ca0", "#843894", "#a14d16", "#08736e", "#ad365c", "#545ac0"];
@@ -916,8 +916,16 @@ const markup = `
       </div>
     </div>
     <div class="cad-actions" role="group" aria-label="Чертёж">
-      <button type="button" class="button" data-action="import">Импорт DXF / DWG</button>
-      <input type="file" data-field="file" accept=".dxf,.dwg" hidden>
+      <div class="cad-import">
+        <button type="button" class="button" data-action="import">Импорт DXF / DWG</button>
+        <select data-field="placement" aria-label="Расположение при импорте" title="Куда добавить объекты">
+          <option value="right">Справа</option>
+          <option value="left">Слева</option>
+          <option value="above">Сверху</option>
+          <option value="below">Снизу</option>
+        </select>
+        <input type="file" data-field="file" accept=".dxf,.dwg" multiple hidden>
+      </div>
       <button type="button" class="button" data-action="save">Сохранить чертёж</button>
       <button type="button" class="button primary" data-action="part">Сохранить деталь</button>
     </div>
@@ -1222,7 +1230,7 @@ function followGrip(notch, previousEntity, nextEntity, previousPath, nextPath) {
   return transformNotch(point => add(next.point, sub(rotate(point), anchor)));
 }
 
-export function mountCadEditor(container, { document: draft, onBack, onSaveDocument, onSavePart, request,
+export function mountCadEditor(container, { document: draft, onBack, onSaveDocument, onSavePart, request, loadParts,
   layoutPart = false, sketchupDesign = false, savedParts, onOpenSavedPart, onEditSavedPart, onPairSavedParts,
   developerDirectory }) {
   container.classList.add("cad-editor");
@@ -1623,9 +1631,13 @@ export function mountCadEditor(container, { document: draft, onBack, onSaveDocum
     return Boolean(entity?.notch && !entity.reference);
   }
 
+  function canvasLayer(entity) {
+    return entity.reference || entity.type === "point" ? "guides" : entity.notch ? "notches" : "cut";
+  }
+
   function canvasShows(entity) {
     if (!entity || ignoredSegments.has(entity.id)) return false;
-    return canvasLayers.has(entity.reference || entity.type === "point" ? "guides" : entity.notch ? "notches" : "cut");
+    return canvasLayers.has(canvasLayer(entity));
   }
 
   function showMeasurements() {
@@ -2150,6 +2162,8 @@ export function mountCadEditor(container, { document: draft, onBack, onSaveDocum
     actions.undo.disabled = running || active || !previous.length;
     actions.redo.disabled = running || active || !future.length;
     actions.import.disabled = running || active;
+    fields.placement.hidden = !current.entities.length;
+    fields.placement.disabled = actions.import.disabled;
     actions.save.disabled = running || active || Boolean(annotationDraft);
     actions.part.disabled = running || active || Boolean(annotationDraft) || !outlines.some(entity => !entity.reference);
     if (existingPart) for (const field of Object.values(partStampFields)) fields[field].readOnly = running;
@@ -2216,8 +2230,8 @@ export function mountCadEditor(container, { document: draft, onBack, onSaveDocum
     draw();
   }
 
-  function rememberEdit() {
-    previous.push({ drawing: current, measurements, model3d });
+  function rememberEdit(restoreView = false) {
+    previous.push({ drawing: current, measurements, model3d, view: restoreView ? { center, scale } : null });
     if (previous.length > 50) previous.shift();
     future.length = 0;
     patternWorkspace?.updateHistory();
@@ -2237,7 +2251,7 @@ export function mountCadEditor(container, { document: draft, onBack, onSaveDocum
       update();
       return false;
     }
-    if (!amend) rememberEdit();
+    if (!amend) rememberEdit(importing);
     copyArray = null;
     arrayInput = "";
     future.length = 0;
@@ -2352,8 +2366,9 @@ export function mountCadEditor(container, { document: draft, onBack, onSaveDocum
   function undo(from, to) {
     if (!from.length || historyBusy() || gesture?.type === "grip" || offsetPreview || notchPreview) return;
     cancelGesture();
-    to.push({ drawing: current, measurements, model3d });
     const snapshot = from.pop();
+    to.push({ drawing: current, measurements, model3d, view: snapshot.view ? { center, scale } : null });
+    if (snapshot.view) ({ center, scale } = snapshot.view);
     setCurrent(snapshot.drawing);
     measurements = snapshot.measurements;
     selected = new Set();
@@ -3582,9 +3597,9 @@ export function mountCadEditor(container, { document: draft, onBack, onSaveDocum
     partSheet.style.transform = `translate(${x}px, ${y}px) scale(${unitsPerPixel * scale})`;
   }
 
-  function fit(entities = current.entities, includeSheet = entities === current.entities) {
+  function fit(entities = current.entities, includeSheet = entities === current.entities, includeNotes = true) {
     stopSavedPartFocus();
-    const points = annotationEnabled && canvasLayers.has("text") ? current.cadAnnotations.flatMap(annotation =>
+    const points = includeNotes && annotationEnabled && canvasLayers.has("text") ? current.cadAnnotations.flatMap(annotation =>
       annotation.kind === "leader" ? [annotation.position, annotationAnchor(annotation)] : [annotation.position]) : [];
     if (existingPart && includeSheet) {
       const { origin, unitsPerPixel, sheetWidth, stampTop } = partSheetGeometry();
@@ -5169,6 +5184,7 @@ export function mountCadEditor(container, { document: draft, onBack, onSaveDocum
       const pointTransform = transformAt(index);
       const newIds = new Map(source.entities.map(entity => [entity.id, newId()]));
       const groups = new Map();
+      const partGroup = source.part && source.ids.size > 1 ? newId() : null;
       for (const entity of source.entities) {
         const result = transform(entity, pointTransform, false);
         result.id = newIds.get(entity.id);
@@ -5181,7 +5197,7 @@ export function mountCadEditor(container, { document: draft, onBack, onSaveDocum
             if (!groups.has(group)) groups.set(group, newId());
             return groups.get(group);
           });
-          const groupPath = [...activeGroup, ...descendants];
+          const groupPath = partGroup ? [...activeGroup, partGroup, ...descendants] : [...activeGroup, ...descendants];
           if (groupPath.length > MAX_GROUP_DEPTH) {
             log("Слишком много вложенных групп для вставки сюда.", true);
             return null;
@@ -5199,21 +5215,24 @@ export function mountCadEditor(container, { document: draft, onBack, onSaveDocum
     return { entities, ids };
   }
 
-  function copyClipboard() {
+  function copyClipboard(transfer) {
     if (running || gesture || offsetPreview || notchPreview) return false;
     const source = copySource(new Set([...selected, ...selectedEdges.keys()]));
     const bounds = selectionBounds(source.entities);
     if (!bounds) return false;
-    cadClipboard = { ...source, entities: structuredClone(source.entities), anchor: bounds.slice(0, 2) };
+    const token = copyCadSelection({ ...source, anchor: bounds.slice(0, 2) }, newId());
+    if (transfer) transfer.setData("text/plain", token);
+    else void window.navigator.clipboard?.writeText(token).catch(() => {});
     log("Выделение скопировано.");
     return true;
   }
 
-  function beginPaste() {
-    if (!cadClipboard || running || gesture || offsetPreview || notchPreview) return false;
+  function beginPaste(source = readCadSelection()) {
+    if (!source || running || gesture || offsetPreview || notchPreview) return false;
     const target = cursor || center;
     choose("paste");
-    pastePlacement = cadClipboard;
+    pastePlacement = source;
+    for (const entity of source.entities) canvasLayers.add(canvasLayer(entity));
     cursor = target;
     update();
     return true;
@@ -6548,6 +6567,7 @@ export function mountCadEditor(container, { document: draft, onBack, onSaveDocum
         snapshot.drawing = { ...snapshot.drawing, entities: snapshot.drawing.entities.map(moveEntity),
           ...(notes ? { cadAnnotations: notes } : {}) };
         snapshot.measurements = moveMeasurements(snapshot.measurements);
+        if (snapshot.view) snapshot.view.center = translate(snapshot.view.center);
       }
       measurements = moveMeasurements(measurements);
       center = translate(center);
@@ -6824,33 +6844,142 @@ export function mountCadEditor(container, { document: draft, onBack, onSaveDocum
       return true;
     },
   });
-  fields.file.addEventListener("change", async () => {
-    const file = fields.file.files[0];
-    fields.file.value = "";
-    if (!file) return;
-    if ((current.entities.length || current.cadAnnotations?.length) && !await confirmAction({
-      title: "Заменить чертёж?", message: "Импорт заменит геометрию текущего чертежа.",
-      confirmLabel: "Заменить", cancelLabel: "Отмена", signal: lifecycle.signal,
-    })) return;
-    void perform(async () => {
-      const result = await request("/api/cad/import?filename=" + encodeURIComponent(file.name), {
-        method: "POST",
-        headers: { "Content-Type": "application/octet-stream" },
-        body: file,
-        signal: lifecycle.signal,
-      });
-      if (lifecycle.signal.aborted) return;
-      const imported = result.document || result;
-      const { entities, warnings = [], diagnostics = [], diagnosticIds = [], repairSummary } = imported;
-      fields.name.value = imported.name || file.name.replace(/\.[^.]+$/, "");
-      choose("select");
-      commit(entities, { warnings, ids: [], nextMeasurements: [], nextAnnotations: [], importing: true });
-      fit();
-      views.warnings.open = !views.warnings.hidden;
-      const summary = [`Импортировано объектов: ${entities.length}`, repairSummary].filter(Boolean).join(". ");
-      if (diagnostics.length) showRepairDiagnostics(diagnostics, diagnosticIds, summary);
-      else log(summary);
+  function insertDrawings(drawings, target = null) {
+    if (lifecycle.signal.aborted) return;
+    let size = current.entities.length, points = storedPointCount(current.entities);
+    const batches = drawings.map(drawing => {
+      const { entities, quantity = 1 } = drawing;
+      if (!entities?.length) throw new Error("Нет объектов для вставки.");
+      size += entities.length * quantity;
+      points += storedPointCount(entities) * quantity;
+      if (size > MAX_CAD_ENTITIES || points > MAX_CAD_POINTS) {
+        throw new Error("Столько объектов или точек не помещается в чертёж. Выберите меньше деталей.");
+      }
+      return { ...drawing, quantity, bounds: selectionBounds(entities) };
     });
+    const offsets = insertionOffsets(batches, selectionBounds(current.entities), fields.placement.value, target);
+    const added = [], ids = [], diagnostics = [], diagnosticIds = [];
+    let start = 0;
+    for (const batch of batches) {
+      const source = { ...batch, depth: 0, ids: new Set(batch.entities.filter(item => !item.parentId).map(item => item.id)) };
+      const copies = buildCopies(source, batch.quantity, i => point => add(point, offsets[start + i - 1]), []);
+      if (!copies) return;
+      added.push(...copies.entities);
+      ids.push(...copies.ids);
+      if (batch.diagnostics?.length) {
+        const map = new Map(batch.entities.map((entity, i) => [entity.id, copies.entities[i].id]));
+        const translate = point => add(point, offsets[start]);
+        for (const issue of batch.diagnostics) {
+          diagnostics.push({ ...issue, point: translate(issue.point), endpoints: issue.endpoints?.map(translate),
+            ids: (issue.ids ?? batch.diagnosticIds ?? []).map(id => map.get(id)) });
+        }
+        diagnosticIds.push(...(batch.diagnosticIds ?? []).map(id => map.get(id)));
+      }
+      start += batch.quantity;
+    }
+    if (!added.length) throw new Error("Нет объектов для вставки.");
+    const warnings = [...new Set([...current.warnings, ...batches.flatMap(batch => batch.warnings ?? [])])].slice(-32);
+    choose("select");
+    for (const entity of added) canvasLayers.add(canvasLayer(entity));
+    commit([...current.entities, ...added], { warnings, ids, importing: true });
+    fit(added, false, false);
+    views.warnings.open = !views.warnings.hidden;
+    const summary = [`Добавлено объектов: ${added.length}`, ...batches.map(batch => batch.repairSummary)].filter(Boolean).join(". ");
+    if (diagnostics.length) showRepairDiagnostics(diagnostics, diagnosticIds, summary);
+    else log(summary);
+  }
+
+  function importFiles(files, target) {
+    if (!files.length) return;
+    void perform(async () => {
+      if (files.some(file => !/\.(dxf|dwg)$/i.test(file.name))) throw new Error("Выберите файлы DXF или DWG.");
+      const drawings = [];
+      for (const file of files) {
+        const result = await request("/api/cad/import?filename=" + encodeURIComponent(file.name), {
+          method: "POST", headers: { "Content-Type": "application/octet-stream" }, body: file, signal: lifecycle.signal,
+        });
+        drawings.push(result.document || result);
+      }
+      insertDrawings(drawings, target);
+    });
+  }
+
+  fields.file.addEventListener("change", () => {
+    const files = Array.from(fields.file.files);
+    fields.file.value = "";
+    importFiles(files);
+  }, listener);
+
+  function acceptsTransfer() {
+    return !patternWorkspace?.isVisible() && !running && !pairing && !gesture && !offsetPreview && !notchPreview
+      && !root.querySelector("dialog[open]");
+  }
+
+  if (!layoutPart) {
+    const acceptDrop = event => {
+      const types = event.dataTransfer.types;
+      const accepted = acceptsTransfer() && (types.includes("Files") || loadParts && types.includes(CAD_PARTS_TYPE));
+      event.preventDefault();
+      event.stopPropagation();
+      event.dataTransfer.dropEffect = accepted ? "copy" : "none";
+      canvas.classList.toggle("is-drop-target", accepted && event.type !== "drop");
+      return accepted;
+    };
+    canvas.addEventListener("dragenter", acceptDrop, listener);
+    canvas.addEventListener("dragover", acceptDrop, listener);
+    canvas.addEventListener("dragleave", () => canvas.classList.remove("is-drop-target"), listener);
+    canvas.addEventListener("drop", event => {
+      if (!acceptDrop(event)) return;
+      const target = world(screenEvent(event));
+      canvas.focus({ preventScroll: true });
+      const parts = event.dataTransfer.getData(CAD_PARTS_TYPE);
+      if (parts) {
+        void perform(async () => insertDrawings(await loadParts(JSON.parse(parts), lifecycle.signal), target));
+      } else importFiles(Array.from(event.dataTransfer.files), target);
+    }, listener);
+  }
+
+  function clipboardTarget(event) {
+    return !event.defaultPrevented && acceptsTransfer() && !event.target.isContentEditable
+      && !event.target.closest?.("input, textarea, select, [role=textbox]");
+  }
+
+  container.addEventListener("copy", event => {
+    if (!clipboardTarget(event) || !copyClipboard(event.clipboardData)) return;
+    event.preventDefault();
+    event.stopPropagation();
+  }, listener);
+
+  function pasteAutoCad() {
+    if (layoutPart || !acceptsTransfer()) return;
+    void perform(async () => {
+      const imported = await request("/api/cad/clipboard", {
+        method: "POST", headers: { "Content-Type": "application/json" }, body: "{}", signal: lifecycle.signal,
+      });
+      insertDrawings([imported]);
+    });
+  }
+
+  let pasteTimer;
+  lifecycle.signal.addEventListener("abort", () => window.clearTimeout(pasteTimer), { once: true });
+  container.addEventListener("paste", async event => {
+    window.clearTimeout(pasteTimer);
+    if (!clipboardTarget(event)) return;
+    event.preventDefault();
+    event.stopPropagation();
+    const text = event.clipboardData?.getData("text/plain")?.trim() || "";
+    if (text.startsWith(CAD_CLIPBOARD_PREFIX)) {
+      const source = await readCadSelection(text);
+      if (lifecycle.signal.aborted || !container.contains(root.activeElement)) return;
+      if (!source) log("Скопируйте выделение в открытом окне LaroccaCAD ещё раз.", true);
+      else beginPaste(source);
+      return;
+    }
+    if (layoutPart) return;
+    const files = Array.from(event.clipboardData?.files ?? []).filter(file => /\.(dxf|dwg)$/i.test(file.name));
+    if (files.length) importFiles(files);
+    else if (/^0\s+SECTION\s+2\s+/i.test(text)) importFiles([new File([text + "\n"], "clipboard.dxf")]);
+    else if (event.isTrusted) pasteAutoCad();
   }, listener);
   for (const field of [fields.option, fields.proportional]) {
     field.addEventListener("input", () => { if (tool === "scale" && parameterDialog.open) draw(); }, listener);
@@ -7070,8 +7199,14 @@ export function mountCadEditor(container, { document: draft, onBack, onSaveDocum
     if (pairing) return;
     if (target.closest?.("input, textarea, select, [role=textbox]") || target.isContentEditable) return;
     if (!event.shiftKey && (key === "c" || key === "v")) {
-      if (event.repeat || !(key === "c" ? copyClipboard() : beginPaste())) return;
-      event.preventDefault();
+      // Let the browser emit copy/paste. Native-only formats may produce no paste event.
+      if (event.repeat) event.preventDefault();
+      else if (key === "v" && event.isTrusted && !layoutPart) {
+        window.clearTimeout(pasteTimer);
+        pasteTimer = window.setTimeout(() => {
+          if (container.contains(root.activeElement)) pasteAutoCad();
+        }, 200);
+      }
       event.stopPropagation();
       return;
     }

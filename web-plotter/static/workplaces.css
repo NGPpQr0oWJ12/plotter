@@ -1628,17 +1628,36 @@ body:has(> .workplace-page.is-registry-desktop:not([hidden])) > .topbar { displa
 .registry-context-menu.is-start-menu .registry-menu-item:has(.registry-app-icon) { --registry-app-icon-size: 27px; min-height: 42px; font-weight: 650; }
 .registry-context-menu.is-start-menu .registry-menu-item:not(:disabled):hover { background: #edf0f5; }
 .registry-context-menu .registry-menu-item:disabled { color: #7b7b7b; }
-.registry-context-menu .registry-color-option[aria-checked="true"] { background: #efefef; font-weight: 700; }
+.registry-context-menu:has(.registry-color-option) {
+  grid-template-columns: repeat(6, 32px);
+  gap: 3px;
+  padding: 8px;
+}
+.registry-context-menu .registry-color-option {
+  justify-content: center;
+  min-height: 32px;
+  padding: 0;
+  border-radius: 7px;
+}
 .registry-color-option::before {
   content: "";
   flex: none;
-  width: 15px;
-  height: 15px;
-  border: 1px solid var(--registry-folder-stroke, var(--registry-folder-default-stroke));
-  border-radius: 4px;
-  background: var(--registry-folder-fill, var(--registry-folder-default-fill));
+  width: 22px;
+  height: 22px;
+  border: 1px solid #0002;
+  border-radius: 50%;
+  background: var(--registry-folder-fill);
 }
-.registry-color-option[aria-checked="true"]::before { outline: 1px solid var(--plotter-mid); outline-offset: 2px; }
+.registry-color-option[aria-checked="true"]::before { outline: 2px solid var(--plotter-ink); outline-offset: 2px; }
+.registry-context-menu .registry-color-option.is-custom {
+  grid-column: 1 / -1;
+  margin-top: 4px;
+  font-size: 13px;
+}
+.registry-color-option.is-custom::before { width: 16px; height: 16px; }
+.registry-color-option.is-custom[aria-checked="false"]::before {
+  background: conic-gradient(#f97874, #ffda80, #7ad79a, #61b9ed, #a48aea, #f97874);
+}
 .registry-context-menu hr { width: auto; margin: 3px 4px; border: 0; border-top: 1px solid var(--plotter-line); }
 .registry-window-search:focus-within,
 .registry-desktop :is(.registry-desktop-icon, .registry-window-control, .registry-task-button, .registry-start-button, .registry-menu-item, .registry-window-sort, .registry-window-view):focus-visible {
