@@ -12,6 +12,29 @@ def rectangle(x0, y0, x1, y1, layer="Крой"):
 
 
 class CutPlanTests(unittest.TestCase):
+    def test_marks_use_the_local_xiao_grid_on_a_fractional_pass_boundary(self):
+        outline = {**rectangle(90.0004, 10, 105, 25), "partNumber": 1}
+        # In global coordinates only the first mark moves. On page two it is the opposite.
+        still = {"partNumber": 1, "points": [[95.0004, 12], [95.0006, 12]]}
+        moving = {"partNumber": 1, "points": [[96.0008, 14], [96.001, 14]]}
+        paths = [rectangle(5, 5, 15, 15), still, outline, moving]
+        plan = prepare_cut_plan({"paths": paths, "optimize": False}, 100, 100, 1)
+        self.assertFalse(plan["issues"])
+        page = plan["pages"][1]
+        self.assertEqual(page["startX"], 90.0004)
+        self.assertEqual([path["index"] for path in page["paths"]], [2, 3])
+        self.assertEqual(page["paths"][1]["points"], moving["points"])
+
+    def test_stationary_paths_without_a_matching_outline_and_closed_paths_still_fail(self):
+        outline = {**rectangle(10, 10, 25, 25), "partNumber": 1}
+        line = {"points": [[15, 12], [15.0001, 12]]}
+        tiny_ring = {**rectangle(15, 12, 15.0001, 12.0001), "partNumber": 1}
+        for path in (line, {**line, "partNumber": 2}, tiny_ring):
+            with self.subTest(path=path):
+                plan = prepare_cut_plan({"paths": [outline, path]}, 100, 100, 1)
+                self.assertEqual(plan["issues"][0]["indices"], [1])
+                self.assertIn("округления координат Xiao", plan["issues"][0]["message"])
+
     def test_independent_compensation_is_applied_once_before_splitting_all_passes(self):
         cw = rectangle(10, 10, 245, 20)
         cw["points"].reverse()
