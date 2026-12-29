@@ -1821,6 +1821,30 @@ class ServerFlowTests(unittest.TestCase):
                 if extra:
                     self.assertEqual(plan["pages"][1]["pathEndIndices"], [5])
 
+    def test_xiao_omits_only_stationary_lines_on_a_numbered_outline(self):
+        workspace = drawing()
+        workspace["excluded"] = []
+        workspace["optimization"]["routeApplied"] = False
+        first = {"layer": "Крой", "closed": True, "partNumber": 1,
+                 "points": [[10, 10], [20, 10], [20, 20], [10, 20]]}
+        line = {"layer": "Крой", "closed": False, "partNumber": 2}
+
+        for mode, offset in (("single", 0), ("roll", self.server.simulator.width)):
+            with self.subTest(mode=mode):
+                previous = [first] if offset else []
+                outline = {**first, "partNumber": 2, "points": [[x + offset, y] for x, y in first["points"]]}
+                x = offset + 15
+                workspace["paths"] = [*previous, outline,
+                                      {**line, "points": [[x, 12], [x, 12.0001]]},
+                                      {**line, "points": [[x, 14], [x, 14.005]]},
+                                      {**line, "points": [[x, 16.0004], [x, 16.0006]]}]
+                plan = self.preview(workspace)
+                self.assertEqual(plan["mode"], mode)
+                self.assertTrue(plan["canUpload"], plan.get("uploadIssue") or plan["issues"])
+                page = plan["pages"][len(previous)]
+                self.assertEqual([path["index"] for path in page["paths"]], [len(previous) + i for i in (0, 2, 3)])
+                self.assertEqual(page["pathEndIndices"], [5, 7, 9])
+
     def test_roll_prevalidates_a_later_section_before_transferring_the_first(self):
         workspace = drawing()
         width = self.server.simulator.width

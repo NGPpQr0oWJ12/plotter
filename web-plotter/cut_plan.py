@@ -248,13 +248,13 @@ def _path(index, layer, points, closed):
     return {"index": index, "layer": layer, "points": [list(point) for point in points], "closed": closed}
 
 
-def _stationary_notch(contour, is_notch, start_x):
-    if not is_notch or contour.closed:
+def _stationary_mark(contour, is_mark, start_x, local_limit):
+    if not is_mark or contour.closed:
         return False
-    points = iter(contour.points)
-    x, y = next(points)
-    start = xiao_coordinates(x - start_x, y)
-    return all(xiao_coordinates(x - start_x, y) == start for x, y in points)
+    # Use the same page origin and rounding as the commands sent to Xiao.
+    positions = (xiao_coordinates(section_local_x(x, start_x, local_limit), y) for x, y in contour.points)
+    start = next(positions)
+    return all(position == start for position in positions)
 
 
 def _intersection_bands(shape, slice_):
@@ -679,6 +679,12 @@ def prepare_cut_plan(job, width, height, page_add_mm, *, roll_pass_length_mm=Non
     part_numbers = [path.get("partNumber") for path in job["paths"]]
     part_numbers = [number if type(number) is int and 1 <= number < 1 << 53 else None for number in part_numbers]
     notch_flags = [path.get("notch") is True for path in job["paths"]]
+    # CAD can leave tiny open strokes alongside a part's closed outline.
+    # Keep standalone contours subject to Xiao's full geometry validation.
+    outlined_parts = {number for number, contour in zip(part_numbers, plan.contours)
+                      if number is not None and contour.closed}
+    marks = [notch or number in outlined_parts for notch, number in zip(notch_flags, part_numbers)]
+    local_limit = section_local_limit(width, page_add)
 
     groups = {}
     cuts, issues = [], []
@@ -696,7 +702,7 @@ def prepare_cut_plan(job, width, height, page_add_mm, *, roll_pass_length_mm=Non
 
     if result["mode"] == "single":
         indexed = [(index, contour) for index, contour in enumerate(plan.contours)
-                   if not _stationary_notch(contour, notch_flags[index], 0.0)]
+                   if not _stationary_mark(contour, marks[index], 0.0, local_limit)]
         if not indexed:
             result["issues"].append({"message": "Насечки слишком малы для реза на Xiao. Добавьте контуры для раскроя.",
                                      "indices": list(range(len(plan.contours)))})
@@ -740,7 +746,7 @@ def prepare_cut_plan(job, width, height, page_add_mm, *, roll_pass_length_mm=Non
             if group_low < low == group_high:
                 first_page -= 1
         if first_page == len(cuts) or high <= cuts[first_page]:
-            if _stationary_notch(contour, notch_flags[index], pages[first_page]["startX"]):
+            if _stationary_mark(contour, marks[index], pages[first_page]["startX"], local_limit):
                 continue
             pieces = [(first_page, contour.points, contour.closed)]
             seams = []
